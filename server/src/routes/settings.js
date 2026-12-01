@@ -10,11 +10,20 @@ import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+// v2.19 安全（P0）：敏感设置键（各类令牌/密钥）只下发给 admin。
+// 此前 GET /api/settings 对任意登录用户全量返回，含 print.agent_token、ai_api_token、ggce_api_token。
+// 非 admin 页面只用 data_source_mode 等非敏感键（AppContext / FindGermplasm 已核实），脱敏不伤功能。
+const SENSITIVE_SETTING_RE = /token|secret|passw(or)?d|api[_-]?key/i;
+
 export default async function settingsRoutes(fastify) {
   fastify.get('/api/settings', { preHandler: [authMiddleware] }, async (request, reply) => {
+    const isAdmin = request.user.role === 'admin';
     const rows = all('SELECT key, value FROM app_setting');
     const settings = {};
-    for (const row of rows) settings[row.key] = row.value;
+    for (const row of rows) {
+      if (!isAdmin && SENSITIVE_SETTING_RE.test(row.key)) continue;
+      settings[row.key] = row.value;
+    }
     return settings;
   });
 

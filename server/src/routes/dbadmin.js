@@ -66,6 +66,36 @@ function classify(sql) {
   throw new Error('仅支持 SELECT / PRAGMA / INSERT / UPDATE / DELETE');
 }
 
+// v2.19 安全（P0）：DENY_CRUD 此前只拦行级编辑（/api/dbadmin/row），SQL 控制台传 confirm:true
+// 即可 DELETE FROM audit_log / UPDATE user —— 写语句现在也按目标表拦截。
+// 解析不出的写语句一律拒绝（fail-closed）；单引号标识符不支持，会因解析不出表名被拒。
+const WRITE_TABLE_RE = /\b(?:insert(?:\s+or\s+\w+)?\s+into|replace\s+into|update(?:\s+or\s+\w+)?|delete\s+from)\s+(?:"([^"]+)"|`([^`]+)`|\[([^\]]+)\]|([A-Za-z_][\w.]*))/gi;
+
+function writeTargetTables(sql) {
+  // 剔除字符串字面量与行注释，避免把值里的词误认成表名
+  const stripped = sql.replace(/'([^']|'')*'/g, "''").replace(/--[^\n]*/g, ' ');
+  const tables = [];
+  let m;
+  WRITE_TABLE_RE.lastIndex = 0;
+  while ((m = WRITE_TABLE_RE.exec(stripped))) {
+    const raw = m[1] || m[2] || m[3] || m[4] || '';
+    const name = raw.split('.').pop().trim();
+    if (name) tables.push(name);
+  }
+  return tables;
+}
+
+function assertWritableWrite(sql) {
+  const tables = writeTargetTables(sql);
+  if (!tables.length) {
+    throw Object.assign(new Error('无法解析写语句的目标表，已拒绝执行'), { statusCode: 400 });
+  }
+  const denied = tables.filter(t => DENY_CRUD.has(t));
+  if (denied.length) {
+    throw Object.assign(new Error(`该表不允许通过 SQL 控制台修改：${denied.join(', ')}`), { statusCode: 403 });
+  }
+}
+
 // 跨表引用关系已移至 ../db/refs.js（FK_REFS，单一事实源）。
 
 function audit(request, action, detail) {
@@ -254,8 +284,11 @@ export default async function dbAdminRoutes(fastify) {
     try {
       assertSingleStatement(sql);
       const kind = classify(sql);
-      if (kind === 'write' && confirm !== true) {
-        return reply.status(400).send({ error: 'WRITE_CONFIRM_REQUIRED', message: '该语句会修改数据，请二次确认' });
+      if (kind === 'write') {
+        if (confirm !== true) {
+          return reply.status(400).send({ error: 'WRITE_CONFIRM_REQUIRED', message: '该语句会修改数据，请二次确认' });
+        }
+        assertWritableWrite(sql);
       }
       const stmt = getDb().prepare(sql);
       if (kind === 'read') {
@@ -267,7 +300,7 @@ export default async function dbAdminRoutes(fastify) {
       audit(request, 'EXEC_SQL', { sql: sql.slice(0, 2000), changes });
       return { kind, changes, lastInsertRowid: r.lastInsertRowid == null ? null : Number(r.lastInsertRowid) };
     } catch (e) {
-      return reply.status(400).send({ error: e.message });
+      return reply.status(e.statusCode || 400).send({ error: e.message });
     }
   });
 

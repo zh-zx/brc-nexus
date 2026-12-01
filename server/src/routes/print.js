@@ -1,5 +1,6 @@
 import { getDb, run, get, all } from '../db/connection.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { readOnlyGuard, isExternal } from '../middleware/permissions.js';
 import { getSetting } from '../db/settings.js';
 import { writeAudit } from '../lib/audit.js';
 import crypto from 'crypto';
@@ -25,6 +26,10 @@ export function checkPrintAgentToken(token) {
 
 export default async function printRoutes(fastify) {
   fastify.post('/api/print', { preHandler: [authMiddleware] }, async (request, reply) => {
+    // v2.19 安全（P0）：labelsHtml 会原样交给打印主机渲染——只允许操作角色提交，
+    // 监管方（只读）与外部用户一律拒绝，避免任何登录账号向打印主机投递任意 HTML。
+    if (isExternal(request.user)) return reply.status(403).send({ error: '外部用户不可提交打印任务' });
+    if (readOnlyGuard(request.user, reply)) return;
     const { items, templateId, printerName, operator, medium, copies, labelsHtml } = request.body;
     if (!items || items.length === 0) return reply.status(400).send({ error: '没有要打印的项目' });
 

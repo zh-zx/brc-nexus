@@ -9,6 +9,14 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UPLOAD_DIR = path.join(__dirname, '../../data/uploads');
 if (!fs.existsSync(UPLOAD_DIR)) fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
+// v2.19 安全（P0）：上传扩展名白名单。此前按原文件名扩展名落盘 + /uploads/ 同源无鉴权静态服务，
+// 传 .html/.svg 后直接访问即可在本站源内执行脚本（存储型 XSS，可窃取 JWT）。
+// 名单覆盖业务实际附件类型（照片/申请材料/表格）；新增类型前先评估是否可内联执行脚本。
+const ALLOWED_UPLOAD_EXTS = new Set([
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.heic',
+  '.pdf', '.xlsx', '.xls', '.csv', '.docx', '.doc', '.pptx', '.ppt', '.txt', '.zip',
+]);
+
 export default async function uploadRoutes(fastify) {
   // 上传附件（文件存 data/uploads/，元数据存 upload_file 表）
   fastify.post('/api/uploads', { preHandler: [authMiddleware] }, async (request, reply) => {
@@ -16,7 +24,13 @@ export default async function uploadRoutes(fastify) {
     if (!data) return reply.status(400).send({ error: '请选择文件' });
     const { v4: uuidv4 } = await import('uuid');
     const id = uuidv4();
-    const ext = path.extname(data.filename || '');
+    const ext = path.extname(data.filename || '').toLowerCase();
+    if (!ALLOWED_UPLOAD_EXTS.has(ext)) {
+      return reply.status(400).send({
+        error: `不支持的文件类型（${ext || '无扩展名'}）`,
+        allowed: [...ALLOWED_UPLOAD_EXTS],
+      });
+    }
     const storedName = id + ext;
     const buffer = await data.toBuffer();
     const maxMb = Math.max(1, getSettingInt('upload.max_mb', 30));

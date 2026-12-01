@@ -103,6 +103,7 @@ verify_*.py / shots_*.py     根目录：Python API/UI 验证脚本与截图对�
 22. 令牌/密码明文**只显示一次**；`ai_token` 只存 sha256（`token_hash`），丢了只能重建，没有找回路径。
 23. `authMiddleware` 每次都回查 `user` 行：账号被删或 `status` 为 `disabled`/`pending`，JWT 立刻失效。
 24. 角色判定在 `middleware/permissions.js`：`admin` / `user_type = operator|approver|regulator|external`。`canApprove` = admin 或 approver；`readOnlyGuard` 只挡 regulator。
+24b. **安全包 A（v2.19，2026-12-01）**：`GET /api/settings` 对非 admin 脱敏 token/secret/password/api_key 键（勿移除，设置页依赖 admin 全量）；`/api/uploads` 走 `ALLOWED_UPLOAD_EXTS` 白名单（新增类型先评估可执行性，**不要加回 svg/html/xml**）；`/uploads/` 静态响应带 nosniff + 危险扩展名沙箱 CSP；SQL 控制台写语句按目标表拦 `DENY_CRUD`（解析不出表名 fail-closed，与踩坑点 19 的承诺一致）；`POST /api/print` 拒绝 external/regulator。
 
 **前端**
 25. Tailwind 摇树：`.t-input` / `.t-card` 若无 JSX 直接引用会被编译剔除，真实样式由别名 `.glass-input { @apply t-input }` / `.glass-panel { @apply t-card }` 承载。verify 脚本断言的是 `.glass-input`，不是 `.t-input`。

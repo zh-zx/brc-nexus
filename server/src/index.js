@@ -239,6 +239,15 @@ export async function buildApp({ integrityWarnings = null } = {}) {
       root: uploadsDir,
       prefix: '/uploads/',
       decorateReply: false, // 避免与客户端静态注册重复添加 sendFile 装饰器
+      // v2.19 安全（P0）：上传侧已有扩展名白名单，这里再加一层防存量——
+      // 历史落盘的危险扩展名不再让浏览器按猜测内联渲染脚本（nosniff + 沙箱 CSP）。
+      setHeaders: (res, filePath) => {
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        const ext = path.extname(filePath).toLowerCase();
+        if (['.html', '.htm', '.svg', '.xml', '.xhtml', '.js', '.mjs'].includes(ext)) {
+          res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+        }
+      },
     });
   }
 

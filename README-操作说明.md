@@ -1259,3 +1259,23 @@ v2.5 引入「以我为中心」的入口：每个用户类型登录后进入**�
 **验证**：`node --test server/test/p0.test.mjs` **13/13 全绿**；重启真实服务（7800）后真库端到端：导入一行已存在编号 CIP-001 → `{"inserted":0,"updated":1,"skipped":0}`，种质总数 **13 → 13**（修复前会是 14）。
 
 **备注**：当时那 12 对重复已随用户「从头试」的清库操作移除（清前整库备份在 `server/data/backups/pre-clean-accession-2026-11-27-01-47-18.db`）。今后从任何来源恢复老数据后再导入，都按编号更新原行，不会复发。
+
+## 六十七、安全包 A：四项高危修复——settings 脱敏 / 上传白名单 / SQL 控制台 DENY_CRUD / 打印角色守卫（v2.19 生产就绪，2026-12-01）
+
+**由来**：用户请外部 AI 对推送后的代码做四级审查，我逐条源码核实后确认其中 4 项 P0 级安全隐患属实：
+
+1. `GET /api/settings` 对**任意登录用户**全量返回 `app_setting`，含 `print.agent_token`（打印代理共享密钥）、`ai_api_token`（旧版管理员级令牌）、`ggce_api_token`；
+2. `/api/uploads` 不校验扩展名，且 `/uploads/` 与 SPA 同源、静态服务无鉴权——传 `.html`/`.svg` 后直接访问即可在本站源内**执行脚本**（存储型 XSS，可窃取 localStorage 里的 JWT）；
+3. 数据库管理台 SQL 控制台写操作只查 `confirm:true`，**不查 `DENY_CRUD`**——`DELETE FROM audit_log` / `UPDATE user` 可绕过管理台的行级编辑拦截；
+4. `POST /api/print` 只要求登录——任何账号都能向打印主机投递任意 `labelsHtml`（打印代理 `nodeIntegration:true` 渲染，等于 RCE 通道）。
+
+**做了什么**：
+
+- `server/src/routes/settings.js`：GET 对非 admin 过滤敏感键（`/token|secret|passw(or)?d|api[_-]?key/i`）；admin 保持全量（设置页要编辑）。非 admin 页面只用 `data_source_mode` 等非敏感键，功能不受影响。
+- `server/src/routes/uploads.js`：`ALLOWED_UPLOAD_EXTS` 扩展名白名单（png/jpg/jpeg/gif/webp/bmp/heic/pdf/xlsx/xls/csv/docx/doc/pptx/ppt/txt/zip），其余 400 并回 `allowed` 列表；`server/src/index.js` 的 `/uploads/` 静态服务加 `X-Content-Type-Options: nosniff`，并对 html/svg/xml/js 等危险扩展名回沙箱 CSP（防**存量**文件）。
+- `server/src/routes/dbadmin.js`：新增 `WRITE_TABLE_RE` 解析写语句目标表，命中 `DENY_CRUD` 五表 → 403；解析不出表名 fail-closed（400）。
+- `server/src/routes/print.js`：`POST /api/print` 拒绝 `external`（`isExternal`，此前全项目 0 处使用）与 `regulator`（`readOnlyGuard`）；操作员/审批员/admin 不受影响。
+
+**验证**：新增 4 条 SEC 用例（先红后绿）；`node --test server/test/p0.test.mjs` **17/17 全绿**；重启真实服务（7800）真库端到端 **16/16 全过**——admin 可见 `ai_api_token`、监管方看不到任何 `*token*` 键且仍拿到 `data_source_mode`；`evil.html` 上传被拒、`ok.png` 放行后已清理；SQL 控制台 `DELETE audit_log` 与 `UPDATE "user"` 均 403 且审计表行数不变；监管方提交打印 403 且 `print_job` 行数不变；`/uploads/` 响应带 `nosniff`。临时 E2E 用户与上传文件均已清理。
+
+**备注**：白名单不含 svg/xml/html 等可内联执行类型，将来确需 SVG 附件须先评估再放行；存量已上传的危险扩展名未物理删除（下载不受影响，只是浏览器不再内联执行）。审查其余意见见「六十八」的计划（数据完整性 / RBAC 收口 / print-agent 加固 / 前端性能 / 工程治理）。

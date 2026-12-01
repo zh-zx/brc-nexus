@@ -372,3 +372,102 @@ test('Excel 去重：导入按 primary_id 匹配界面建的行，同编号更�
   assert.equal(sk.statusCode, 200, sk.body);
   assert.equal(sk.json().skipped, 1, '同编号在 skip 模式下应被跳过');
 });
+
+// ---------- 安全包（v2.19 P0，2026-12-01 第三方代码审查整改） ----------
+// 覆盖面：settings 敏感键脱敏 / 上传扩展名白名单 / SQL 控制台 DENY_CRUD / 打印任务角色守卫。
+
+test('SEC-1 settings：敏感键（令牌/密钥）仅 admin 可见，普通用户不下发', async () => {
+  run("INSERT OR REPLACE INTO app_setting (key, value) VALUES ('print.agent_token', 'sec-agent-token-123')");
+
+  const adminRes = await app.inject({ method: 'GET', url: '/api/settings', headers: adminHeaders() });
+  assert.equal(adminRes.statusCode, 200, adminRes.body);
+  const adminBody = adminRes.json();
+  assert.equal(adminBody['print.agent_token'], 'sec-agent-token-123', 'admin 应能看到打印代理令牌');
+  assert.ok('ai_api_token' in adminBody, 'admin 应能看到 ai_api_token');
+
+  const created = await app.inject({ method: 'POST', url: '/api/users', headers: adminHeaders(), payload: { username: 'sec1', password: 'sec112345', role: 'user' } });
+  assert.equal(created.statusCode, 200, created.body);
+  const tok = signToken({ id: created.json().id, username: 'sec1', role: 'user', user_type: 'operator' });
+
+  const uRes = await app.inject({ method: 'GET', url: '/api/settings', headers: bearer(tok) });
+  assert.equal(uRes.statusCode, 200, uRes.body);
+  const uBody = uRes.json();
+  for (const k of Object.keys(uBody)) {
+    assert.ok(!/token|secret|passw(or)?d|api[_-]?key/i.test(k), `普通用户不应收到敏感键：${k}`);
+  }
+  assert.equal(uBody['print.agent_token'], undefined, '打印代理令牌不能下发给普通用户');
+  assert.equal(uBody['ai_api_token'], undefined, 'AI 管理员令牌不能下发给普通用户');
+  assert.equal(uBody.data_source_mode, 'local', '普通用户仍应拿到非敏感设置（AppContext 依赖）');
+});
+
+test('SEC-2 uploads：拒绝 .html/.svg 等可内联执行的扩展名，正常图片放行', async () => {
+  const boundary = '----brc' + crypto.randomBytes(8).toString('hex');
+  const mp = (filename, content, mime) => Buffer.concat([
+    Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\nContent-Type: ${mime}\r\n\r\n`),
+    Buffer.from(content),
+    Buffer.from(`\r\n--${boundary}--\r\n`),
+  ]);
+  const upload = (filename, content, mime) => app.inject({
+    method: 'POST', url: '/api/uploads',
+    headers: { ...bearer(adminToken), 'content-type': `multipart/form-data; boundary=${boundary}` },
+    payload: mp(filename, content, mime),
+  });
+
+  const bad = await upload('evil.html', '<script>alert(1)</script>', 'text/html');
+  assert.equal(bad.statusCode, 400, '危险扩展名 .html 必须被拒绝（存储型 XSS 入口）');
+  const badSvg = await upload('evil.svg', '<svg onload="alert(1)"/>', 'image/svg+xml');
+  assert.equal(badSvg.statusCode, 400, '内联可执行的 .svg 必须被拒绝');
+
+  const ok = await upload('ok.png', Buffer.from([0x89, 0x50, 0x4e, 0x47]), 'image/png');
+  assert.equal(ok.statusCode, 200, ok.body);
+  assert.equal(ok.json().file.originalName, 'ok.png');
+  // 清理：删除刚上传的临时文件（落盘在 server/data/uploads）
+  const del = await app.inject({ method: 'DELETE', url: `/api/uploads/${ok.json().file.id}`, headers: adminHeaders() });
+  assert.equal(del.statusCode, 200, del.body);
+});
+
+test('SEC-3 SQL 控制台：写语句命中 DENY_CRUD 表必须 403，普通表写仍放行并审计', async () => {
+  const denied = await app.inject({
+    method: 'POST', url: '/api/dbadmin/query', headers: adminHeaders(),
+    payload: { sql: "DELETE FROM audit_log WHERE id = '__never__'", confirm: true },
+  });
+  assert.equal(denied.statusCode, 403, 'DELETE audit_log 必须被拒绝（DENY_CRUD 不能被 SQL 控制台绕过）');
+
+  const denied2 = await app.inject({
+    method: 'POST', url: '/api/dbadmin/query', headers: adminHeaders(),
+    payload: { sql: "UPDATE \"user\" SET status = 'disabled' WHERE id = '__never__'", confirm: true },
+  });
+  assert.equal(denied2.statusCode, 403, 'UPDATE user 必须被拒绝');
+
+  const allowed = await app.inject({
+    method: 'POST', url: '/api/dbadmin/query', headers: adminHeaders(),
+    payload: { sql: 'DELETE FROM operator WHERE 0 = 1', confirm: true },
+  });
+  assert.equal(allowed.statusCode, 200, allowed.body);
+  assert.equal(allowed.json().kind, 'write');
+  assert.ok(get("SELECT COUNT(*) AS c FROM audit_log WHERE action = 'EXEC_SQL'").c >= 1, '合法写操作仍应写审计');
+});
+
+test('SEC-4 打印：监管方/外部用户禁止提交打印任务，操作员可提交', async () => {
+  const mk = async (username, userType) => {
+    const r = await app.inject({ method: 'POST', url: '/api/users', headers: adminHeaders(), payload: { username, password: 'pw123456', role: 'user', userType } });
+    assert.equal(r.statusCode, 200, r.body);
+    return signToken({ id: r.json().id, username, role: 'user', user_type: userType });
+  };
+  const regTok = await mk('sec_reg', 'regulator');
+  const extTok = await mk('sec_ext', 'external');
+  const opTok = await mk('sec_op', 'operator');
+  const payload = { items: [{ primaryId: 'SEC-P-1' }], templateId: 't', printerName: 'p', operator: 'x', medium: 'paper', copies: 1 };
+  const submit = (t) => app.inject({
+    method: 'POST', url: '/api/print',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${t}` },
+    payload,
+  });
+
+  const r1 = await submit(regTok);
+  assert.equal(r1.statusCode, 403, '监管方不应能提交打印任务');
+  const r2 = await submit(extTok);
+  assert.equal(r2.statusCode, 403, '外部用户不应能提交打印任务');
+  const r3 = await submit(opTok);
+  assert.equal(r3.statusCode, 200, r3.body);
+});

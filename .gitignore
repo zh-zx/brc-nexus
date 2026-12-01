@@ -19,6 +19,7 @@ backups/
 .env
 .env.*
 server/data/.jwt-secret
+print-agent/config.json
 
 # vendored 参考（体量/外部仓库，不入库）
 ggce-server/

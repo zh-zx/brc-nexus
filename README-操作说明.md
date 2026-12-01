@@ -1358,3 +1358,49 @@ v2.5 引入「以我为中心」的入口：每个用户类型登录后进入**�
 - 重启真实服务（7800，真库）端到端 **31/31 全过**：fail-closed 探针、匿名 401、admin 登录、临时 operator/approver/regulator/external 四身份矩阵抽查（读面放行/拒绝、写面收口）、临时用户清理。
 
 **明确不做 / 边界**：不改各 handler 内既有个体判断（保留为第二道防线，双层防御）；不实现外部申请者前端（架构决策 11 的访问方式未定）；`GET /api/dist/requests/:id` 归属校验由 SPEC-001 负责，本包不重复改；`GET /api/settings` 对 external 仍放行（脱敏在 handler 内做）；`GET /uploads/*` 静态服务保持公开（文件内容安全依赖上传白名单 + nosniff/CSP）。
+
+## 七十一、print-agent 加固包 D：sandbox / token / 串行队列 / 心跳退避（v2.19 生产就绪，2026-12-01）
+
+**由来**：print-agent 是全系统唯一在接打印机的 Windows PC 上常驻、且直接渲染服务端下发 HTML 的进程，v2.19 审查时却集齐了多项硬红线违规与可靠性缺陷：
+
+- 两个 Electron 窗口都是 `nodeIntegration: true` / `contextIsolation: false`，打印页用 `executeJavaScript` 拼接模板字符串（违反红线 3）；
+- WS 握手不带 `?token=`，服务端一旦配置 `print.agent_token`，代理即被 `close(4001)` 拒绝，打印链路直接断；
+- 状态回写 `await import('node-fetch')`，而该依赖从未安装——回写必抛错，`print_job` 永远停在 `pending`；
+- 重连是固定 10s / 30s 两档，无心跳检测，半开连接会一直挂着；
+- 打印任务无串行队列，服务端连发多单时多个回调并发操作同一个打印窗口；
+- 真库 E2E 还暴露一个服务端缺陷：`fastify.printAgent` 写在 WS 插件的**封装子实例**上，`printRoutes` 插件读不到 → `POST /api/print` 静默不发送任务（不报错、任务留 pending）。
+
+**做了什么**：
+
+- 新增 4 个纯 CJS 模块（便于 `node:test` 直接单测，不依赖 Electron）：
+  - `print-agent/src/config.js`：配置解析。优先级 env（`BRC_SERVER_URL` / `BRC_AGENT_TOKEN`）> 第一个存在的 `config.json`（候选：`BRC_AGENT_CONFIG` → userData 目录 → 安装目录）> 默认 `http://localhost:7800`；输出 `wsUrl`（http→ws、https→wss、token 经 `encodeURIComponent`）。
+  - `print-agent/src/backoff.js`：`nextReconnectDelay(attempt)` = `min(30000, 1000 * 2^attempt)`，即 1s→2s→4s→…→30s 封顶。
+  - `print-agent/src/queue.js`：`createSerialQueue(processor, onError)`，Promise 链保证 maxActive=1；单任务失败不阻塞后续；暴露 `pending` 供日志。
+  - `print-agent/src/serverApi.js`：`createServerApi({serverUrl, token, fetchImpl, timeoutMs})`，用原生 `fetch` 回写 `/api/print/update`；有 token 才带 `Authorization: Bearer`；`AbortSignal.timeout` 默认 10s。
+- `print-agent/preload.js`（新建）：`contextBridge` 只暴露 `onLog / onStatus / onPrinters / onConfig` 四个只读订阅，不暴露 `ipcRenderer / require / process`。
+- `print-agent/ui/`（新建）：`index.html` 带 CSP（`default-src 'none'; script-src 'self'`），`renderer.js` 全部 `textContent` 写入；新增「服务器」「代理令牌」两行状态；日志最多 200 行自动滚底。
+- `print-agent/main.js` 全文重写：
+  - 打印窗口 `nodeIntegration:false / contextIsolation:true / sandbox:true / javascript:false`，主窗口同前三项 + `preload`；`executeJavaScript` 归零（静态守卫测试锁定）。
+  - 打印链路：`loadURL(data:text/html)` → 等 800ms 渲染 → `webContents.print`（`silent:true`、`deviceName`、`copies`、30s 超时）→ 成功/失败/超时/异常**四路径一律回写**；任务入串行队列。
+  - 心跳：30s 一次 ping/pong，未回 pong 直接 `terminate()` 触发重连。
+  - 退避：`close` 且非主动退出才重连，delay 取 `nextReconnectDelay(attempt)` 后自增；**只有收到服务端 `{type:'registered'}` 确认才清零**——修正 4001 被误判为连接成功、退避永远停在 1s 的缺陷。
+  - `shutdown()` 幂等：清定时器、停心跳、终止 WS、销毁打印窗口；`window-all-closed` / `before-quit` 都走它。
+- `server/src/index.js`：WS 插件改用 `rootFastify`（根实例）挂 `printAgent`，并在 `register` 消息后回 `{type:'registered'}`。
+- `print-agent/package.json` 加 `"test": "node --test test/"`；`.gitignore` 加 `print-agent/config.json`（含令牌，永不入库）。
+
+**验证**：
+
+- `cd print-agent && node --test test/` **10/10 全绿**：配置 env 优先/文件回退/默认值/损坏文件、`wsUrl` 编码与 https→wss、退避序列 `[1000,2000,4000,8000,16000,30000,30000]`、串行队列 maxActive=1 与失败不阻塞、回写 Bearer/401/空 token 不带头、红线 3 静态守卫（无 `nodeIntegration:true`、无 `contextIsolation:false`、无 `executeJavaScript`、`sandbox:true` ≥2、`javascript:false`、无 node-fetch）。
+- `cd server && node --test` **43/43 全绿**（含包 C 路由矩阵 10 项）；`cd client && npm run build` 成功（1947 modules）。
+- 重启真实服务（7800，真库）三阶段 E2E，全程用不存在的打印机名 `BRC-E2E-NO-SUCH-PRINTER`（Electron 返回 `Invalid deviceName provided`，不产生真实出纸）：
+  - Phase A（服务端未配 token，fail-open）：代理连接注册 → 建单 → 打印失败 → 回写 `status=error`；重启服务端后代理按 1s/2s/4s 退避自动重连。
+  - Phase B（配置 `print.agent_token` 后）：错误 Bearer 调 `/api/print/update` → 401；无 token 代理连接被 4001 拒绝，日志给出可操作提示，退避 1s→2s→4s→8s 正确升级。
+  - Phase C（代理端配正确 token）：注册成功 → 建单 → 失败回写成功；结束后 `PUT /api/settings {"print.agent_token":""}` 还原并复核为空。
+- E2E 创建的 3 条 `print_job` 与 3 条 `E2E-PRINT-AGENT-%` 继代事件已精确清理（`{"deletedJobs":3,"leftJobs":0,"leftEvents":0}`）。
+
+**明确不做 / 边界**：
+
+- **托盘常驻 / 关窗最小化未做**：当前代理关窗即退出，与全局交付红线「打印代理类要托盘常驻、关窗口=最小化」有差距；这是范围外发现，另行立项决定（涉及托盘图标资源与单实例锁，与本次安全模型重写是两件事）。
+- 真实出纸未验证（E2E 故意用不存在打印机名），需在接热敏打印机的实机上补一次真机验收。
+- 打印队列里 33 条历史 `pending` 任务（旧链路坏掉时沉积）未自动重发，保持原状；如需补打由界面重发。
+- `electron-builder` 打包未跑（`npm run dist` 需在目标机执行）；令牌轮换 UI 未做，当前换令牌 = 服务端设置 + 代理端改动后各自重启。

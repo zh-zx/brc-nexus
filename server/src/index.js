@@ -178,34 +178,39 @@ export async function buildApp({ integrityWarnings = null } = {}) {
   await fastify.register(websocket);
 
   // WebSocket endpoint for print agents
-  fastify.register(async function (fastify) {
-    fastify.get('/ws/print-agent', { websocket: true }, (socket, req) => {
+  // v2.19 包 D：printAgent 必须挂在根实例上。插件回调里的 fastify 是封装子实例，
+  // 写在子实例上 printRoutes 插件读不到，POST /api/print 会静默不发送任务。
+  const rootFastify = fastify;
+  fastify.register(async function (instance) {
+    instance.get('/ws/print-agent', { websocket: true }, (socket, req) => {
       // v2.19 P0：握手鉴权（共享密钥 print.agent_token，经 ?token= 传入）。未授权则拒绝，
       // 阻止任意 LAN 主机抢先冒充代理、截获发往真实打印机的标签内容。
       let agentToken = '';
       try { agentToken = new URL(req.url, 'http://localhost').searchParams.get('token') || ''; } catch { agentToken = ''; }
       if (!checkPrintAgentToken(agentToken).ok) {
-        fastify.log.warn('拒绝未授权打印代理连接');
+        rootFastify.log.warn('拒绝未授权打印代理连接');
         try { socket.close(4001, 'unauthorized'); } catch { /* ignore */ }
         return;
       }
-      fastify.printAgent = socket;
+      rootFastify.printAgent = socket;
 
       socket.on('message', (data) => {
         try {
           const msg = JSON.parse(data.toString());
           if (msg.type === 'register') {
-            fastify.log.info(`Print agent registered: ${msg.printers?.join(', ') || 'unknown'}`);
+            rootFastify.log.info(`Print agent registered: ${msg.printers?.join(', ') || 'unknown'}`);
             socket.printers = msg.printers || [];
+            // v2.19 包 D：注册确认。代理收到后才清零重连退避——否则 4001 拒绝会被误判为连接成功。
+            try { socket.send(JSON.stringify({ type: 'registered' })); } catch { /* ignore */ }
           }
         } catch (e) {
-          fastify.log.error('Invalid message from print agent');
+          rootFastify.log.error('Invalid message from print agent');
         }
       });
 
       socket.on('close', () => {
-        fastify.log.info('Print agent disconnected');
-        fastify.printAgent = null;
+        rootFastify.log.info('Print agent disconnected');
+        rootFastify.printAgent = null;
       });
     });
   });

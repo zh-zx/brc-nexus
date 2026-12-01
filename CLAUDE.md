@@ -3,7 +3,7 @@
 ## 硬红线（Hard Rules，违反任意一条视为任务失败，禁止提交）
 
 > 2026-12-01 用户下发的强约束，原文落录于此处（最顶部）。**先遵守，再动手。**
-> 现状差距（如实记录，修复已归入整改包）：红线 1 **已清零**（2026-12-01 包 C：`server/src/middleware/routePolicy.js` 已创建并接管全部 `/api/` 路由，`server/test/route-policy.test.mjs` 做全路由双向比对）；红线 3 的 `print-agent/main.js` 当前仍是 `nodeIntegration: true` / `contextIsolation: false` + `executeJavaScript` 模板拼接（归包 D）；红线 5 的 SQL 控制台当前放行 `DENY_CRUD` 五表之外的写操作（二次确认 + 写审计），尚未收敛为只读。差距清零前，新代码一律按红线执行。
+> 现状差距（如实记录，修复已归入整改包）：红线 1 **已清零**（2026-12-01 包 C：`server/src/middleware/routePolicy.js` 已创建并接管全部 `/api/` 路由，`server/test/route-policy.test.mjs` 做全路由双向比对）；红线 3 **已清零**（2026-12-01 包 D：print-agent 两个 BrowserWindow 均为 `nodeIntegration:false / contextIsolation:true / sandbox:true`，打印窗口另加 `javascript:false`，`executeJavaScript` 归零；WS 带 token、30s 心跳、1s→30s 退避、串行打印队列、原生 fetch 回写；服务端 `fastify.printAgent` 改挂根实例）；红线 5 的 SQL 控制台当前放行 `DENY_CRUD` 五表之外的写操作（二次确认 + 写审计），尚未收敛为只读。差距清零前，新代码一律按红线执行。
 
 ### 安全与权限
 1. 禁止新建仅挂 `authMiddleware` 却未显式声明角色权限的写路由；所有新路由必须在 `server/src/middleware/routePolicy.js` 登记允许角色，并补齐角色矩阵测试。
@@ -108,7 +108,7 @@ node --test server/test/p0.test.mjs   # 后端集成测试（不需起服务）
 - 端口：server `7800`（`BRC_PORT`），client dev `5173`（vite 把 `/api`、`/ws` 代理到 7800）。
 - 数据库：`server/data/brc.db`（`BRC_DB_PATH` 可覆盖），WAL 模式，旁挂 `brc.db-wal` / `brc.db-shm`。
 - 其它数据：`server/data/uploads`（静态服务在 `/uploads/`）、`server/data/backups`、`server/data/.jwt-secret`（gitignore）、`server/data/.restore-pending.json`（恢复标记）。
-- 环境变量：`BRC_PORT`、`BRC_DB_PATH`、`BRC_LOG_LEVEL`、`BRC_DEBUG`（开启后 500 响应附 `detail`）、`JWT_SECRET`、`BRC_SERVER_URL`（print-agent）。
+- 环境变量：`BRC_PORT`、`BRC_DB_PATH`、`BRC_LOG_LEVEL`、`BRC_DEBUG`（开启后 500 响应附 `detail`）、`JWT_SECRET`、`BRC_SERVER_URL` / `BRC_AGENT_TOKEN` / `BRC_AGENT_CONFIG`（print-agent；`BRC_AGENT_HEADLESS=1` 可无窗口跑 E2E）。
 - 生产模式：server 会静态托管 `client/dist`（`wildcard: true` 实时读盘）→ **重新构建前端后无需重启 server**，刷新浏览器即可。
 
 ## 目录地图
@@ -151,9 +151,10 @@ verify_*.py / shots_*.py     根目录：Python API/UI 验证脚本与截图对�
 
 **依赖与运行时**
 2. `server/package.json` 仍声明 `sql.js`，但代码已全部迁到 `node:sqlite` —— 该依赖是残留；`Setup.tsx` 里「使用内置 sql.js 数据库」文案也已过期。
-3. `print-agent/main.js` 用 `await import('node-fetch')` 调 `/api/print/update`，但 **node-fetch 未声明也未安装** → 打印状态回写抛错，`print_job` 永远停在 `pending`。
-4. print-agent 连 `ws://host:7800/ws/print-agent` **不带 `?token=`**，而服务端 v2.19 已要求握手 token。一旦在设置里配置 `print.agent_token`，打印代理会被 4001 拒绝、打印链路直接断。未配置时是 fail-open（仅告警），投产前必须配置。
+3. **已修复（v2.19 包 D）**：`print-agent/main.js` 曾用 `await import('node-fetch')` 回写 `/api/print/update`，该包未安装 → 回写必失败、`print_job` 永挂 `pending`。现改用 Node/Electron 内置 `fetch`，成功/失败/超时/异常四路径一律回写；`node-fetch` 已不再依赖，别再加回。
+4. **已修复（v2.19 包 D）**：print-agent 的 WS 握手已带 `?token=`（`BRC_AGENT_TOKEN` 优先，其次 `config.json` 的 `token`；候选文件 `BRC_AGENT_CONFIG` → userData → 安装目录），`/api/print/update` 带 `Authorization: Bearer`。服务端配置 `print.agent_token` 后，令牌不符会被 `close(4001)` 拒绝，代理端按退避重试并打印可操作提示。未配置 `print.agent_token` 时仍是 fail-open（仅告警），投产前必须配置。
 5. `fastify.printAgent` 是**单例全局**，同一时刻只接受一个代理连接；多台打印机须在同一台 PC 上。
+5b. **Fastify 插件封装陷阱（v2.19 包 D E2E 实测）**：`fastify.printAgent` 必须挂在**根实例**上。插件回调里的 `fastify` 是封装子实例，写在子实例上 `printRoutes` 插件读不到 → `POST /api/print` 静默不发送任务（不报错）。`server/src/index.js` 已改用 `rootFastify`。代理注册后服务端回 `{type:'registered'}`，代理只有收到该确认才清零重连退避，否则 4001 会退化成每秒重试。
 
 **数据模型**
 6. `batch-update` 三态语义：值 `''` = **跳过**（Excel 空单元格兼容），值 `null` = **显式清空**（删 `data_json` 键），其他 = 写入。`mode:'replace'` 覆盖 / `'merge'` 只填空。`primaryId` 不可清空。
@@ -200,6 +201,7 @@ verify_*.py / shots_*.py     根目录：Python API/UI 验证脚本与截图对�
 # 后端集成测试（node:test + fastify.inject，自动用临时 DB，不需起服务）
 cd server && node --test test/p0.test.mjs
 cd server && node --test test/integrity.test.mjs   # 数据完整性包 B：事务/改名级联/primary_id 判重/索引
+cd print-agent && node --test test/                # 代理加固回归：配置/退避/队列/回写/红线 3 静态守卫
 
 # API 层验证（需 server 在 7800 运行；用硬编码 admin/admin123 登录）
 python verify_v215.py        # 多维表格契约、筛选与 sqlite 直查对照、权限、自由增键

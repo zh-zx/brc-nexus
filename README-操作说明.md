@@ -1312,3 +1312,26 @@ v2.5 引入「以我为中心」的入口：每个用户类型登录后进入**�
 **补记验证**：新增测试 B-7（`integrity.test.mjs`）——临时用户 `ren5` 改名 `ren6` 前直插 15 张表各一行 + `login_log` 行，改名后逐列断言级联成功、审计两表保持旧名；先红后绿（初跑报 `excel_upload.uploaded_by 未级联`），最终全量 `node --test test/p0.test.mjs test/integrity.test.mjs` **24/24 全绿**。重启真实服务后真库端到端 **22/22 全过**：15 个新登记列全部跟随改名，`dist_order.handler` / `subculture_event.operator` 两处自由文本保持原值，`login_log` / `audit_log` 保持旧名，临时数据清理后直查计数全 0。
 
 **备注（范围外，后续排期）**：审查其余整改包（C RBAC 收口 / D print-agent 加固 / E 前端性能 / F 工程治理）按顺序排期。
+
+## 六十九、SPEC-001 分发任务单联动扣减库存（v2.19 生产就绪，2026-12-01）
+
+**由来**：分发任务单（`dist_order`）此前只是记账——创建时不校验申请是否已批准、不扣减任何实物库存，`dist_order` 与 `inventory` / `freezer_sample` 两本账完全脱节；同时 `GET /api/dist/requests/:id` 对任何登录用户开放，外部申请者可读他人申请。用户以 SPEC-001 立项（规格已先落录 `CLAUDE.md` 顶部），按 12 条硬红线实施。
+
+**做了什么**：
+
+- `server/src/db/schema.js`：`dist_order` 新增 `stock_deducted INTEGER DEFAULT 0`（建表语句 + `PRAGMA table_info` 幂等迁移，兼容旧库）。
+- `server/src/routes/dist.js`：
+  - `POST /api/dist/orders` 重写：仅 `status='approved'` 的申请可生成任务单（pending/in_review/rejected → 400）；`items[]` 每项强制 `{ source: 'inventory'|'freezer', sourceId: string, qty: 正整数 }`，不合格 → 400；扣减库存 +（冻存来源）写 `freezer_movement`（`DIST_OUT`）+ 插 `dist_order(stock_deducted=1)` 全部在同一 `tx()` 内，任一明细可用库存不足 → 整单回滚并回 409（`item` 带可用量），绝不允许负数或部分扣减；事务提交后 `writeAudit()` 记录每项扣减前后数量快照。
+  - 新增 `POST /api/dist/orders/:id/reverse`（仅 admin）：不物理删除任务单，事务内把数量加回（冻存另写 `DIST_REVERSE` movement）、`status='reversed'`、`stock_deducted=0`、写 `DIST_ORDER_REVERSE` 审计；重复撤销 409，历史未扣库单（`stock_deducted=0`）400；源行已被删除时记 `restored:false` 不凭空造行。
+  - `GET /api/dist/requests/:id` 归属收口：admin/approver/regulator 可读全部，external/operator 仅本人创建（他人 403）；返回 orders 增加 `stockDeducted` 字段（旧字段名不变）。
+  - `DELETE /api/dist/requests/:id`：存在已扣库任务单时 409，须先撤销。
+  - `POST /api/dist/check-inventory`：items 增加 `id`（附加字段，供前端选择扣减行）。
+- 前端最小适配（不改主题样式）：`client/src/pages/Distribution.tsx` 的「分发物品」自由文本框改为**从库存匹配结果勾选扣减行 + 填数量**（未先查库存时给出引导提示）；任务单列表对已扣库单提供「撤销」按钮与「已撤销」标记；`client/src/api.ts` 增 `reverseDistOrder`；`client/src/utils.ts` 增 7 个中英文案键。
+
+**验证**：
+
+- 新增 `server/test/dist-stock.test.mjs` 9 项（先红后绿）：pending/in_review/rejected → 400 库存不变；不足 → 409 整单回滚（含不存在的来源）；正常出库 → 库存减、`stock_deducted=1`、`audit_log` 含扣减前后快照；冻存 5 取 2 剩 3 行保留 + `DIST_OUT`；`POST /api/dist/orders` 与 `GET /api/dist/requests/:id` 的 6 身份权限矩阵（未登录 401 / external·operator 仅本人 / regulator·approver·admin 全量）；撤销加回 + 重复撤销 409 + 历史单 400；items 8 组非法入参全 400；已扣库申请删除 409、撤销后可删。
+- `cd server && node --test` **33/33 全绿**；`cd client && npm run build` 成功。
+- 重启真实服务（7800）真库端到端 **13/13 全过**（临时行 + 真实 API，跑前 `VACUUM INTO` 快照）：pending 400 / 不足 409 / 正常扣减与审计 / 冻存 5→3 行保留 / GET 详情 `stockDeducted` / 撤销回加 / 重复撤销 409 / 冻存撤销回 5；结束清理后直查计数全 0。
+
+**明确不做**（沿用 SPEC-001 边界）：库存预留/锁库、物流接口对接、前端主题样式调整；冻存来源出库本期界面选择器未覆盖（走 API 传 `source:'freezer'`）。

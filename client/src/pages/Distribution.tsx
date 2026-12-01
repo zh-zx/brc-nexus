@@ -31,7 +31,7 @@ const Distribution: React.FC = () => {
   // sub-forms
   const [approveComment, setApproveComment] = useState('');
   const [invResult, setInvResult] = useState<any>(null);
-  const [orderForm, setOrderForm] = useState<any>({ pickupMethod: 'self', logisticsNo: '', handler: '', items: '' });
+  const [orderForm, setOrderForm] = useState<any>({ pickupMethod: 'self', logisticsNo: '', handler: '', pick: {} });
   const [trackForm, setTrackForm] = useState<any>({ reportNo: '', consumedQty: '', remainderHandle: '', note: '' });
 
   const loadFlow = useCallback(async () => {
@@ -57,7 +57,7 @@ const Distribution: React.FC = () => {
     setDetail(d);
     setApproveComment('');
     setInvResult(null);
-    setOrderForm({ pickupMethod: 'self', logisticsNo: '', handler: '', items: '' });
+    setOrderForm({ pickupMethod: 'self', logisticsNo: '', handler: '', pick: {} });
     setTrackForm({ reportNo: '', consumedQty: '', remainderHandle: '', note: '' });
   };
 
@@ -103,15 +103,30 @@ const Distribution: React.FC = () => {
 
   const issueOrder = async () => {
     if (!detail) return;
+    // SPEC-001：items[] 每项 { source, sourceId, qty 正整数 }，从库存匹配结果勾选生成
+    const items = Object.entries(orderForm.pick as Record<string, string>)
+      .map(([sourceId, v]) => ({ source: 'inventory', sourceId, qty: Number(v) }))
+      .filter(it => Number.isInteger(it.qty) && it.qty > 0);
+    if (!items.length) { alert(t('dist.pickRequired', language)); return; }
     try {
       await api.createDistOrder({
         requestId: detail.id,
         pickupMethod: orderForm.pickupMethod,
         logisticsNo: orderForm.logisticsNo,
         handler: orderForm.handler,
-        items: orderForm.items.split('\n').map((s: string) => s.trim()).filter(Boolean),
+        items,
       });
       setMsg(`✓ ${t('dist.order', language)}`);
+      openDetail(detail.id);
+    } catch (e: any) { alert(e.message); }
+  };
+
+  const reverseOrder = async (orderId: string) => {
+    if (!detail) return;
+    if (!window.confirm(t('dist.reverseConfirm', language))) return;
+    try {
+      await api.reverseDistOrder(orderId);
+      setMsg(`✓ ${t('dist.reversed', language)}`);
       openDetail(detail.id);
     } catch (e: any) { alert(e.message); }
   };
@@ -367,19 +382,58 @@ const Distribution: React.FC = () => {
                   <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${o.pickupMethod === 'logistics' ? 'bg-purple-100 text-purple-700' : 'bg-gray-100 text-gray-600'}`}>{o.pickupMethod === 'logistics' ? t('dist.logistics', language) : t('dist.self', language)}</span>
                   {o.logisticsNo && <span className="text-xs font-mono text-gray-600">№ {o.logisticsNo}</span>}
                   {o.handler && <span className="text-xs text-gray-500">{t('dist.handler', language)}: {o.handler}</span>}
+                  {o.status === 'reversed' && <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-gray-100 text-gray-500">{t('dist.reversed', language)}</span>}
+                  {isAdmin && Number(o.stockDeducted) === 1 && o.status !== 'reversed' && (
+                    <button onClick={() => reverseOrder(o.id)} className="px-2 py-1 rounded-lg text-[10px] font-bold bg-red-50 text-red-500 hover:bg-red-100">{t('dist.reverse', language)}</button>
+                  )}
                   <span className="text-xs text-gray-400 ml-auto">{new Date(o.shippedAt).toLocaleString()}</span>
                 </div>
               ))}
               {isAdmin && (
-                <div className="bg-gray-50 rounded-xl p-4 flex flex-wrap gap-2">
-                  <select value={orderForm.pickupMethod} onChange={e => setOrderForm({ ...orderForm, pickupMethod: e.target.value })} className="glass-input rounded-lg px-3 py-2 text-sm">
-                    <option value="self">{t('dist.self', language)}</option>
-                    <option value="logistics">{t('dist.logistics', language)}</option>
-                  </select>
-                  <input type="text" value={orderForm.logisticsNo} onChange={e => setOrderForm({ ...orderForm, logisticsNo: e.target.value })} placeholder={t('dist.logisticsNo', language)} className="glass-input rounded-lg px-3 py-2 text-sm flex-1 min-w-[150px]" />
-                  <input type="text" value={orderForm.handler} onChange={e => setOrderForm({ ...orderForm, handler: e.target.value })} placeholder={t('dist.handler', language)} className="glass-input rounded-lg px-3 py-2 text-sm flex-1 min-w-[120px]" />
-                  <input type="text" value={orderForm.items} onChange={e => setOrderForm({ ...orderForm, items: e.target.value })} placeholder={`${t('dist.items', language)} (一行一个)`} className="glass-input rounded-lg px-3 py-2 text-sm flex-1 min-w-[150px]" />
-                  <button onClick={issueOrder} className="btn-primary px-4 py-2 rounded-lg text-sm font-bold"><Truck className="w-4 h-4 inline mr-1" />{t('dist.issue', language)}</button>
+                <div className="bg-gray-50 rounded-xl p-4 space-y-3">
+                  <div className="flex flex-wrap gap-2">
+                    <select value={orderForm.pickupMethod} onChange={e => setOrderForm({ ...orderForm, pickupMethod: e.target.value })} className="glass-input rounded-lg px-3 py-2 text-sm">
+                      <option value="self">{t('dist.self', language)}</option>
+                      <option value="logistics">{t('dist.logistics', language)}</option>
+                    </select>
+                    <input type="text" value={orderForm.logisticsNo} onChange={e => setOrderForm({ ...orderForm, logisticsNo: e.target.value })} placeholder={t('dist.logisticsNo', language)} className="glass-input rounded-lg px-3 py-2 text-sm flex-1 min-w-[150px]" />
+                    <input type="text" value={orderForm.handler} onChange={e => setOrderForm({ ...orderForm, handler: e.target.value })} placeholder={t('dist.handler', language)} className="glass-input rounded-lg px-3 py-2 text-sm flex-1 min-w-[120px]" />
+                    <button onClick={issueOrder} className="btn-primary px-4 py-2 rounded-lg text-sm font-bold"><Truck className="w-4 h-4 inline mr-1" />{t('dist.issue', language)}</button>
+                  </div>
+                  <div>
+                    <p className="text-[10px] font-bold text-gray-400 uppercase mb-1">{t('dist.stockItems', language)}</p>
+                    <p className="text-[11px] text-gray-400 mb-2">{t('dist.stockItemsHint', language)}</p>
+                    {!invResult ? (
+                      <p className="text-xs text-amber-600 bg-amber-50 rounded-lg px-3 py-2">{t('dist.stockHintFirst', language)}</p>
+                    ) : (
+                      <div className="space-y-1 max-h-52 overflow-auto">
+                        {(invResult.rooms || []).flatMap((r: any) => (r.items || []).map((i: any) => (
+                          <label key={i.id} className="flex items-center gap-2 bg-white border border-gray-100 rounded-lg px-3 py-1.5 text-xs">
+                            <input
+                              type="checkbox"
+                              checked={orderForm.pick[i.id] !== undefined}
+                              onChange={e => {
+                                const pick = { ...orderForm.pick };
+                                if (e.target.checked) pick[i.id] = '1';
+                                else delete pick[i.id];
+                                setOrderForm({ ...orderForm, pick });
+                              }}
+                            />
+                            <span className="font-bold text-gray-700">{i.germplasmName}</span>
+                            <span className="text-gray-400">{r.room} · {t('dist.available', language)} {i.quantity}</span>
+                            <input
+                              type="number" min={1} step={1}
+                              value={orderForm.pick[i.id] ?? ''}
+                              disabled={orderForm.pick[i.id] === undefined}
+                              onChange={e => setOrderForm({ ...orderForm, pick: { ...orderForm.pick, [i.id]: e.target.value } })}
+                              className="glass-input rounded px-2 py-1 text-xs w-20 ml-auto"
+                              placeholder={t('dist.qty', language)}
+                            />
+                          </label>
+                        )))}
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
             </div>

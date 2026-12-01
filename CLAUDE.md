@@ -30,7 +30,7 @@
 2. **违禁词静态检查** `scripts/lint-guardrails.mjs`（约 20 行 Node）：扫到 `nodeIntegration:\s*true` 报错；`server/src/routes/` 下裸 `DELETE FROM` 不在白名单表则告警/报错；硬编码版本号多处不一致报错；根目录新出现 `verify_*.py` 报错。
 3. **测试永远只跑临时隔离库**：所有后端测试统一像 `p0.test.mjs` 一样用 `os.tmpdir()` 建临时 SQLite，绝不碰生产 `server/data/brc.db`。
 
-## SPEC-001：分发任务单联动扣减库存（待实施，2026-12-01 记录）
+## SPEC-001：分发任务单联动扣减库存（已实施，2026-12-01）
 
 ### 1. 目标与边界（只做这几件事）
 - 创建分发任务单（POST /api/dist/orders）时，必须扣减对应的实物库存（inventory / freezer_sample）。
@@ -73,6 +73,8 @@
 - `GET /api/dist/requests/:id`（`dist.js:75`）现无归属校验——任何登录用户可读任意申请，与权限矩阵有差距，需一并收口。
 - `inventory.quantity` 为 INTEGER；`freezer_sample.quantity` 为 REAL（「原 5 管取 2 管」按 INTEGER 管数语义处理）。
 - `writeAudit()` 在 `server/src/lib/audit.js`；`freezer_movement` 表已存在（`schema.js:270`）。
+
+**实施结果（2026-12-01）**：上述差距已全部清零——`dist_order.stock_deducted` 幂等迁移；`POST /api/dist/orders` 按 §2–§5 重写（approved 校验、items 契约、tx 扣减、409 整单回滚、审计扣减前后快照）；新增 `POST /api/dist/orders/:id/reverse`（撤销加回，不物理删除；重复撤销 409、历史未扣库单 400）；`GET /api/dist/requests/:id` 归属收口 + orders 增 `stockDeducted`（旧字段名不变）；`DELETE /api/dist/requests/:id` 对已扣库单 409；`check-inventory` items 附 `id`。验收：`server/test/dist-stock.test.mjs` 9 项先红后绿，全量 `node --test` 33/33，重启后真库 E2E 13/13（清理计数全 0）；前端 `Distribution.tsx` 的扣减明细改为从库存匹配结果勾选（冻存来源走 API），新增撤销按钮。详见 `README-操作说明.md` 第六十九节。
 
 ## 定位
 

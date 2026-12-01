@@ -393,6 +393,10 @@ export const api = {
   async createDistOrder(data: any) {
     return request<{ success: boolean; id: string }>('/api/dist/orders', { method: 'POST', body: JSON.stringify(data) });
   },
+  async reverseDistOrder(id: string) {
+    // 无 body：request() 会自动省略 Content-Type（否则 Fastify 判 400）
+    return request<{ success: boolean }>(`/api/dist/orders/${id}/reverse`, { method: 'POST' });
+  },
   async createDistTracking(data: any) {
     return request<{ success: boolean; id: string }>('/api/dist/tracking', { method: 'POST', body: JSON.stringify(data) });
   },

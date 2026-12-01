@@ -383,9 +383,19 @@ export function runMigrations() {
       items_json TEXT,
       shipped_at TEXT,
       status TEXT DEFAULT 'issued',
+      stock_deducted INTEGER DEFAULT 0,
       created_at TEXT DEFAULT (datetime('now'))
     )
   `);
+  // Migration: SPEC-001 分发任务单联动扣减库存（stock_deducted 标记）——兼容旧库幂等补列
+  try {
+    const doCols = all('PRAGMA table_info(dist_order)');
+    if (!doCols.some(c => c.name === 'stock_deducted')) {
+      run('ALTER TABLE dist_order ADD COLUMN stock_deducted INTEGER DEFAULT 0');
+    }
+  } catch (e) {
+    // ignore - column may already exist
+  }
   run(`
     CREATE TABLE IF NOT EXISTS dist_tracking (
       id TEXT PRIMARY KEY,

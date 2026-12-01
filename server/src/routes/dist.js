@@ -1,4 +1,4 @@
-import { get, all, run } from '../db/connection.js';
+import { get, all, run, tx } from '../db/connection.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { canApprove, readOnlyGuard } from '../middleware/permissions.js';
 import { getSettingInt, getSettingJson } from '../db/settings.js';
@@ -75,6 +75,13 @@ export default async function distRoutes(fastify) {
   fastify.get('/api/dist/requests/:id', { preHandler: [authMiddleware] }, async (request, reply) => {
     const req = get('SELECT * FROM dist_request WHERE id = ?', [request.params.id]);
     if (!req) return reply.status(404).send({ error: '未找到申请' });
+    // SPEC-001 权限矩阵：external/operator 仅可读本人创建的申请；admin/approver/regulator 可读全部
+    const privileged = request.user.role === 'admin'
+      || request.user.user_type === 'regulator'
+      || request.user.user_type === 'approver';
+    if (!privileged && req.created_by !== request.user.username) {
+      return reply.status(403).send({ error: '无权查看该申请' });
+    }
     const approvals = all('SELECT * FROM dist_approval WHERE request_id = ? ORDER BY stage, created_at', [req.id]);
     const orders = all('SELECT * FROM dist_order WHERE request_id = ? ORDER BY created_at', [req.id]);
     const tracking = all('SELECT * FROM dist_tracking WHERE request_id = ? ORDER BY report_at DESC', [req.id]);
@@ -82,7 +89,7 @@ export default async function distRoutes(fastify) {
     return {
       ...mapReq(req),
       approvals: approvals.map(a => ({ id: a.id, stage: a.stage, approver: a.approver, comment: a.comment, decision: a.decision, createdAt: a.created_at })),
-      orders: orders.map(o => ({ id: o.id, pickupMethod: o.pickup_method, logisticsNo: o.logistics_no, handler: o.handler, itemsJson: o.items_json ? JSON.parse(o.items_json) : [], shippedAt: o.shipped_at, status: o.status })),
+      orders: orders.map(o => ({ id: o.id, pickupMethod: o.pickup_method, logisticsNo: o.logistics_no, handler: o.handler, itemsJson: o.items_json ? JSON.parse(o.items_json) : [], shippedAt: o.shipped_at, status: o.status, stockDeducted: o.stock_deducted })),
       tracking: tracking.map(t => ({ id: t.id, orderId: t.order_id, reportNo: t.report_no, consumedQty: t.consumed_qty, remainderHandle: t.remainder_handle, note: t.note, reportAt: t.report_at, user: t.user_id })),
       uploads: uploads.map(u => ({ id: u.id, originalName: u.original_name, storedName: u.stored_name, uploadedBy: u.uploaded_by, createdAt: u.created_at })),
       flow: getFlow('dist').map(s => ({ stageNo: s.stage_no, title: s.title, titleEn: s.title_en, requiredDocs: JSON.parse(s.required_docs_json || '[]') })),
@@ -147,6 +154,11 @@ export default async function distRoutes(fastify) {
 
   fastify.delete('/api/dist/requests/:id', { preHandler: [authMiddleware] }, async (request, reply) => {
     if (request.user.role !== 'admin') return reply.status(403).send({ error: '需要管理员权限' });
+    // SPEC-001：已扣库的任务单不允许随申请物理删除——必须先撤销任务单把数量加回
+    const deducted = get('SELECT COUNT(*) AS c FROM dist_order WHERE request_id = ? AND stock_deducted = 1', [request.params.id]);
+    if ((deducted?.c || 0) > 0) {
+      return reply.status(409).send({ error: '该申请存在已扣库的分发任务单，请先撤销任务单（数量加回）再删除' });
+    }
     run('DELETE FROM dist_request WHERE id = ?', [request.params.id]);
     run('DELETE FROM dist_approval WHERE request_id = ?', [request.params.id]);
     run('DELETE FROM dist_order WHERE request_id = ?', [request.params.id]);
@@ -242,7 +254,7 @@ export default async function distRoutes(fastify) {
       const rn = i.room_name || '未分类';
       if (!roomMap[rn]) { roomMap[rn] = { room: rn, count: 0, items: [] }; rooms.push(roomMap[rn]); }
       roomMap[rn].count += (i.quantity || 0);
-      roomMap[rn].items.push({ germplasmName: i.germplasm_name, quantity: i.quantity, form: i.form, barcode: i.barcode, expiryDate: i.expiry_date || null });
+      roomMap[rn].items.push({ id: i.id, germplasmName: i.germplasm_name, quantity: i.quantity, form: i.form, barcode: i.barcode, expiryDate: i.expiry_date || null });
     }
     return {
       resourceType,
@@ -255,7 +267,7 @@ export default async function distRoutes(fastify) {
     };
   });
 
-  // ---- 分发任务单 ----
+  // ---- 分发任务单（SPEC-001：生成任务单联动扣减实物库存） ----
   fastify.post('/api/dist/orders', { preHandler: [authMiddleware] }, async (request, reply) => {
     if (readOnlyGuard(request.user, reply)) return;
     if (request.user.role !== 'admin') return reply.status(403).send({ error: '需要管理员权限' });
@@ -263,24 +275,129 @@ export default async function distRoutes(fastify) {
     if (!requestId) return reply.status(400).send({ error: '申请ID必填' });
     const req = get('SELECT * FROM dist_request WHERE id = ?', [requestId]);
     if (!req) return reply.status(404).send({ error: '未找到申请' });
+    // SPEC-001 状态机：仅已批准的申请可生成任务单（pending / in_review / rejected → 400）
+    if (req.status !== 'approved') {
+      return reply.status(400).send({ error: `仅已批准的申请可生成任务单（当前状态：${req.status}）` });
+    }
+    // SPEC-001 数据契约：items[] 每项必填 { source: 'inventory'|'freezer', sourceId: string, qty: 正整数 }
+    if (!Array.isArray(items) || items.length === 0) {
+      return reply.status(400).send({ error: 'items 必须为非空数组，每项 {source, sourceId, qty}' });
+    }
+    for (const it of items) {
+      if (!it || typeof it !== 'object') return reply.status(400).send({ error: 'items 每项必须为对象 {source, sourceId, qty}' });
+      if (it.source !== 'inventory' && it.source !== 'freezer') return reply.status(400).send({ error: "source 必须为 'inventory' 或 'freezer'" });
+      if (typeof it.sourceId !== 'string' || !it.sourceId.trim()) return reply.status(400).send({ error: 'sourceId 必须为非空字符串' });
+      if (!Number.isInteger(it.qty) || it.qty <= 0) return reply.status(400).send({ error: 'qty 必须为正整数' });
+    }
     const { v4: uuidv4 } = await import('uuid');
     const id = uuidv4();
-    run('INSERT INTO dist_order (id, request_id, pickup_method, logistics_no, handler, items_json, shipped_at, status, created_at) VALUES (?,?,?,?,?,?,datetime(\'now\'),?,?)',
-      [id, requestId, pickupMethod || 'self', logisticsNo || '', handler || '', JSON.stringify(Array.isArray(items) ? items : []), 'issued', new Date().toISOString()]);
-    // v2.19 P0 审计：分发实物发放（出库）事件——种质/数量/物流/经办，实物问责链关键环。
+    // SPEC-001：扣减库存 +（冻存来源）写 freezer_movement + 插 dist_order 必须同一事务；
+    // 任一明细不足 → 抛 INSUFFICIENT_STOCK，整单回滚后返回 409，绝不允许负数或部分扣减。
+    let snapshots;
+    try {
+      snapshots = tx(h => {
+        const snaps = [];
+        for (const it of items) {
+          const table = it.source === 'freezer' ? 'freezer_sample' : 'inventory';
+          const row = h.get(`SELECT * FROM ${table} WHERE id = ?`, [it.sourceId]);
+          const beforeQty = row ? Number(row.quantity || 0) : 0;
+          if (!row || beforeQty < it.qty) {
+            const err = new Error('库存不足');
+            err.code = 'INSUFFICIENT_STOCK';
+            err.item = { source: it.source, sourceId: it.sourceId, qty: it.qty, available: beforeQty };
+            throw err;
+          }
+          h.run(`UPDATE ${table} SET quantity = quantity - ? WHERE id = ?`, [it.qty, it.sourceId]);
+          if (it.source === 'freezer') {
+            // 部分出库只减数量，绝不删除样品行
+            h.run("UPDATE freezer_sample SET updated_at = datetime('now') WHERE id = ?", [it.sourceId]);
+            h.run('INSERT INTO freezer_movement (id, box_id, sample_id, action, operator, user_id) VALUES (?,?,?,?,?,?)',
+              [uuidv4(), row.box_id || null, it.sourceId, 'DIST_OUT', request.user.username, request.user.id || '']);
+          }
+          snaps.push({ source: it.source, sourceId: it.sourceId, qty: it.qty, beforeQty, afterQty: beforeQty - it.qty });
+        }
+        h.run('INSERT INTO dist_order (id, request_id, pickup_method, logistics_no, handler, items_json, shipped_at, status, stock_deducted) VALUES (?,?,?,?,?,?,?,?,?)',
+          [id, requestId, pickupMethod || 'self', logisticsNo || '', handler || '', JSON.stringify(items), new Date().toISOString(), 'issued', 1]);
+        return snaps;
+      });
+    } catch (e) {
+      if (e.code === 'INSUFFICIENT_STOCK') {
+        return reply.status(409).send({ error: '库存不足，整单未扣减', item: e.item });
+      }
+      throw e;
+    }
+    // v2.19 P0 审计：分发实物发放（出库）事件——含每项扣减前后数量快照，实物问责链关键环。
     writeAudit({
       table: 'dist_order',
       recordId: id,
       action: 'DIST_ORDER',
       req: request,
+      before: { stocks: snapshots.map(s => ({ source: s.source, sourceId: s.sourceId, quantity: s.beforeQty })) },
       after: {
         requestId, reqNo: req.req_no, pickupMethod: pickupMethod || 'self',
         logisticsNo: logisticsNo || '', handler: handler || '',
-        items: (Array.isArray(items) ? items : []).slice(0, 200),
+        items: snapshots,
       },
     });
     pushMessage({ user_id: req.created_by ? (get('SELECT id FROM user WHERE username = ?', [req.created_by])?.id || null) : null, type: 'dist_order', title: '分发任务单已生成', title_en: 'Distribution Order Created', body: `申请 ${req.req_no} 已生成分发任务单`, body_en: `Order created for ${req.req_no}`, ref_table: 'dist_request', ref_id: requestId });
     return { success: true, id };
+  });
+
+  // ---- 撤销分发任务单（SPEC-001：不物理删除，把扣减数量加回） ----
+  fastify.post('/api/dist/orders/:id/reverse', { preHandler: [authMiddleware] }, async (request, reply) => {
+    if (request.user.role !== 'admin') return reply.status(403).send({ error: '需要管理员权限' });
+    const order = get('SELECT * FROM dist_order WHERE id = ?', [request.params.id]);
+    if (!order) return reply.status(404).send({ error: '未找到任务单' });
+    if (order.status === 'reversed') return reply.status(409).send({ error: '该任务单已撤销' });
+    if (Number(order.stock_deducted) !== 1) return reply.status(400).send({ error: '该任务单未扣减库存（历史单），无可回加数量' });
+    let items = [];
+    try { items = JSON.parse(order.items_json || '[]'); } catch (e) { items = []; }
+    if (!Array.isArray(items)) items = [];
+    const { v4: uuidv4 } = await import('uuid');
+    let snapshots;
+    try {
+      snapshots = tx(h => {
+        // 幂等闸门：只有 stock_deducted=1 才能切到 reversed，防并发重复撤销
+        const upd = h.run("UPDATE dist_order SET status = 'reversed', stock_deducted = 0 WHERE id = ? AND stock_deducted = 1", [request.params.id]);
+        if (!upd.changes) {
+          const err = new Error('该任务单已撤销');
+          err.code = 'ALREADY_REVERSED';
+          throw err;
+        }
+        const snaps = [];
+        for (const it of items) {
+          if (!it || (it.source !== 'inventory' && it.source !== 'freezer') || !it.sourceId || !Number.isInteger(it.qty)) continue;
+          const table = it.source === 'freezer' ? 'freezer_sample' : 'inventory';
+          const row = h.get(`SELECT * FROM ${table} WHERE id = ?`, [it.sourceId]);
+          const beforeQty = row ? Number(row.quantity || 0) : 0;
+          let afterQty = beforeQty;
+          if (row) {
+            h.run(`UPDATE ${table} SET quantity = quantity + ? WHERE id = ?`, [it.qty, it.sourceId]);
+            afterQty = beforeQty + it.qty;
+            if (it.source === 'freezer') {
+              h.run("UPDATE freezer_sample SET updated_at = datetime('now') WHERE id = ?", [it.sourceId]);
+              h.run('INSERT INTO freezer_movement (id, box_id, sample_id, action, operator, user_id) VALUES (?,?,?,?,?,?)',
+                [uuidv4(), row.box_id || null, it.sourceId, 'DIST_REVERSE', request.user.username, request.user.id || '']);
+            }
+          }
+          // 源行已被删除时 restored=false：仍允许撤销记账，但不凭空造行
+          snaps.push({ source: it.source, sourceId: it.sourceId, qty: it.qty, beforeQty, afterQty, restored: !!row });
+        }
+        return snaps;
+      });
+    } catch (e) {
+      if (e.code === 'ALREADY_REVERSED') return reply.status(409).send({ error: '该任务单已撤销' });
+      throw e;
+    }
+    writeAudit({
+      table: 'dist_order',
+      recordId: request.params.id,
+      action: 'DIST_ORDER_REVERSE',
+      req: request,
+      before: { status: order.status, stocks: snapshots.map(s => ({ source: s.source, sourceId: s.sourceId, quantity: s.beforeQty, restored: s.restored })) },
+      after: { status: 'reversed', items: snapshots },
+    });
+    return { success: true };
   });
 
   // ---- 使用跟踪（接收方定期回传） ----

@@ -1,5 +1,79 @@
 # CLAUDE.md — BRC Nexus v2
 
+## 硬红线（Hard Rules，违反任意一条视为任务失败，禁止提交）
+
+> 2026-12-01 用户下发的强约束，原文落录于此处（最顶部）。**先遵守，再动手。**
+> 现状差距（如实记录，修复已归入整改包）：红线 1 的 `server/src/middleware/routePolicy.js` 尚未创建（现行权限散在各路由 handler）；红线 3 的 `print-agent/main.js` 当前仍是 `nodeIntegration: true` / `contextIsolation: false` + `executeJavaScript` 模板拼接（归包 D）；红线 5 的 SQL 控制台当前放行 `DENY_CRUD` 五表之外的写操作（二次确认 + 写审计），尚未收敛为只读。差距清零前，新代码一律按红线执行。
+
+### 安全与权限
+1. 禁止新建仅挂 `authMiddleware` 却未显式声明角色权限的写路由；所有新路由必须在 `server/src/middleware/routePolicy.js` 登记允许角色，并补齐角色矩阵测试。
+2. 禁止把任何密钥/Token 类配置（`*.token`、`*_token`、`*secret*`）返回给非 admin 接口。
+3. 禁止在 Electron `BrowserWindow` 中开启 `nodeIntegration: true` 或 `contextIsolation: false`；禁止用 `executeJavaScript` 拼接变量。
+4. 禁止用户上传 `.html/.svg/.js` 并同源静态托管；所有文件下载必须经鉴权接口并加 `X-Content-Type-Options: nosniff`。
+5. 禁止在 SQL 控制台放行任何写操作（仅允许只读查询）。
+
+### 数据与事务
+6. 凡涉及 2 条及以上 SQL 写操作，必须包裹在 `connection.js` 的 `tx(h => ...)` 内，且内部只用 `h.run / h.get / h.all`。
+7. 禁止在 `GET` 路由里执行 `INSERT / UPDATE / DELETE`（除明确允许的登录/审计外）。
+8. 禁止绕过 `db/refs.js` 的 `guardedDelete()` 直接物理删除有子表引用的主表记录。
+9. 数值过滤使用 `CAST(x AS REAL)` 前，必须先排除 `NULL`、`''` 与非数字字符串，禁止空值被当成 `0`。
+
+### 工程与测试
+10. 禁止修改无关文件的注释与代码；禁止在仓库根目录新增 `verify_*.py` 或测试数据文件。
+11. 任何 Bug 修复必须采用「先写必失败的复现测试 → 再修代码 → 测试转绿」的顺序，不允许口头声称已修复。
+12. 任何变更完成后必须跑通：`cd server && node --test` 与 `cd client && npm run build`，并贴出实际终端输出。
+
+## 机器硬门禁（第 2 层，待建，2026-12-01 记录）
+
+> 目标：让违规在测试/CI 里直接红灯，而不是靠自觉；放进 `npm test` 与 GitHub Actions。三项均未建，按序落地：
+1. **全路由权限防漏测试** `server/test/route-guard.test.mjs`：Fastify 启动后用 `app.printRoutes()` 或 `onRoute` 钩子枚举全部已注册 `(METHOD, URL)`，对照白名单表（哪些公开 / 各角色可调）；新路由忘配权限或忘补测试 → 直接红灯。
+2. **违禁词静态检查** `scripts/lint-guardrails.mjs`（约 20 行 Node）：扫到 `nodeIntegration:\s*true` 报错；`server/src/routes/` 下裸 `DELETE FROM` 不在白名单表则告警/报错；硬编码版本号多处不一致报错；根目录新出现 `verify_*.py` 报错。
+3. **测试永远只跑临时隔离库**：所有后端测试统一像 `p0.test.mjs` 一样用 `os.tmpdir()` 建临时 SQLite，绝不碰生产 `server/data/brc.db`。
+
+## SPEC-001：分发任务单联动扣减库存（待实施，2026-12-01 记录）
+
+### 1. 目标与边界（只做这几件事）
+- 创建分发任务单（POST /api/dist/orders）时，必须扣减对应的实物库存（inventory / freezer_sample）。
+- **明确不做（防 AI 过度发挥）**：本期不做库存预留/锁库、不做物流接口对接、不改前端主题样式。
+
+### 2. 前置条件与状态机（防脏数据）
+- 仅当 `dist_request.status === 'approved'` 时允许生成分发任务单；`pending` / `in_review` / `rejected` 一律返回 400。
+- 扣减数量 `qty` 必须为正整数；任一明细可用库存不足时，**整单拒绝（409 CONFLICT）**，不允许扣成负数或部分扣减。
+
+### 3. 数据契约（写死入参/出参/表改动）
+- 新增字段：`dist_order.stock_deducted` (INTEGER DEFAULT 0)，通过 `schema.js` 幂等迁移添加。
+- `POST /api/dist/orders` 的 `items[]` 每项必填：`{ source: 'inventory' | 'freezer', sourceId: string, qty: number }`。
+- 不破坏现有 `GET /api/dist/requests/:id` 的返回字段名。
+
+### 4. 权限矩阵（必须穷举 6 种身份）
+| 身份 | POST /api/dist/orders | GET /api/dist/requests/:id |
+|---|---|---|
+| 未登录 | 401 | 401 |
+| external | 403 | 仅本人创建 200，他人 403 |
+| regulator | 403 | 全部 200 |
+| operator | 403 | 仅本人创建 200，他人 403 |
+| approver | 403 | 全部 200 |
+| admin | 200 | 全部 200 |
+
+### 5. 事务、一致性与审计（写死底线）
+- 扣减库存 + 写 `freezer_movement`（若来源为冻存）+ 插 `dist_order` 必须在同一个 `tx()` 内完成。
+- 必须调用 `writeAudit()` 记录扣减前后数量快照。
+- 删除或回滚场景：不允许物理删除已扣库的任务单；需提供撤销接口把数量加回。
+
+### 6. 验收测试清单（AI 必须全部写成 node:test 且跑绿）
+1. pending/rejected 申请单发任务单 → 400，库存不变。
+2. 某一项库存不足 → 409，整单事务回滚，所有项库存均未扣减。
+3. 正常出库 → 库存准确减少、`dist_order` 生成、`audit_log` 落库。
+4. external / regulator / operator 调用 → 403。
+5. 冻存部分出库（原 5 管取 2 管）→ 剩余 3 管，**绝不能整行删除**。
+
+**现状核对（2026-12-01，实施前必读）**：
+- `dist_order` 无 `stock_deducted` 列（`schema.js:377` 起的建表语句）。
+- `POST /api/dist/orders`（`dist.js:259`）现仅 admin 可调，**不校验审批状态、不扣库存、不在事务内**。
+- `GET /api/dist/requests/:id`（`dist.js:75`）现无归属校验——任何登录用户可读任意申请，与权限矩阵有差距，需一并收口。
+- `inventory.quantity` 为 INTEGER；`freezer_sample.quantity` 为 REAL（「原 5 管取 2 管」按 INTEGER 管数语义处理）。
+- `writeAudit()` 在 `server/src/lib/audit.js`；`freezer_movement` 表已存在（`schema.js:270`）。
+
 ## 定位
 
 CIP-CCCAP（国际马铃薯中心亚太中心）**种质资源管理系统**：局域网单机部署，SQLite 单库 + 多设备浏览器访问 + Windows 打印代理 + AI/MCP 接入。覆盖种质档案、性状字典、库存/冻存、组培继代、工单巡检、引进分发审批、标签设计与打印。

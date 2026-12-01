@@ -24,17 +24,37 @@ function isLocked(username) {
 
 // v2.19 数据完整性（包 B）：用户名改动时需同步的功能引用（表.列存的是 username）。
 // audit_log / login_log 有意不级联——审计留痕保留历史原名，不可篡改。
+// dist_order.handler 与 subculture_event.operator 是界面手填的自由文本，不是登录名引用，不级联。
 // 新增「存 username 的列」时必须登记到这里，否则改名后会留下悬空引用。
 const RENAME_CASCADE_SQL = [
+  // 业务操作留痕
   'UPDATE operation_record SET operator = ? WHERE operator = ?',
   'UPDATE freezer_movement SET operator = ? WHERE operator = ?',
+  'UPDATE operation_record_review SET reviewer = ? WHERE reviewer = ?',
+  'UPDATE record_time_correction SET corrected_by = ? WHERE corrected_by = ?',
+  'UPDATE cryo_record SET operator = ? WHERE operator = ?',
+  'UPDATE cryo_alarm SET resolved_by = ? WHERE resolved_by = ?',
+  // 审批流与用户引用
   'UPDATE user SET approved_by = ? WHERE approved_by = ?',
+  'UPDATE intro_request SET created_by = ? WHERE created_by = ?',
+  'UPDATE intro_approval SET approver = ? WHERE approver = ?',
+  'UPDATE dist_request SET created_by = ? WHERE created_by = ?',
+  'UPDATE dist_approval SET approver = ? WHERE approver = ?',
+  // 工单 / 巡检
+  'UPDATE work_order SET created_by = ? WHERE created_by = ?',
+  'UPDATE work_order_assignee SET assigned_by = ? WHERE assigned_by = ?',
   'UPDATE work_order_feedback SET username = ? WHERE username = ?',
   'UPDATE work_daily_report SET username = ? WHERE username = ?',
-  // 包 B 补齐此前遗漏的三处
+  'UPDATE inspection_task SET created_by = ? WHERE created_by = ?',
+  'UPDATE inspection_record SET username = ? WHERE username = ?',
+  // 文件 / 导入 / 令牌 / 种质
   'UPDATE ai_token SET created_by = ? WHERE created_by = ?',
   'UPDATE upload_file SET uploaded_by = ? WHERE uploaded_by = ?',
+  'UPDATE excel_upload SET uploaded_by = ? WHERE uploaded_by = ?',
   'UPDATE accession SET last_modified_by = ? WHERE last_modified_by = ?',
+  'UPDATE accession_omics SET created_by = ? WHERE created_by = ?',
+  // 登录锁定状态跟随账号（否则改名可绕过仍生效的锁定）
+  'UPDATE login_lock SET username = ? WHERE username = ?',
 ];
 
 export default async function authRoutes(fastify) {

@@ -1294,9 +1294,21 @@ v2.5 引入「以我为中心」的入口：每个用户类型登录后进入**�
 
 - `server/src/db/schema.js`：迁移尾部新增**防御式唯一索引**——先查是否有重复 `primary_id`，有则告警并跳过建索引（不静默删数据、不阻断启动），清理重复后重启自动补建；另补 6 组索引（`idx_inventory_room`、`idx_inventory_accession`、`idx_omics_accession`、`idx_dist_approval_request`、`idx_dist_order_request`、`idx_dist_tracking_request`）。
 - `server/src/routes/accessions.js`：POST 建行前按 `primary_id` 查重 → 409 并回 `existingId`；INSERT 包 try/catch，并发窗口下撞唯一索引同样回 409（不再变 500）；PUT 改号查重（排除自身）→ 409。
-- `server/src/routes/auth.js`：级联 SQL 收敛为模块级登记表 `RENAME_CASCADE_SQL`（现有 8 条，注释写明 `audit_log` / `login_log` 有意不级联、审计留旧名）；用户行更新与全部级联放进同一 `tx()`。
+- `server/src/routes/auth.js`：级联 SQL 收敛为模块级登记表 `RENAME_CASCADE_SQL`（初版 8 条，后经「补全级联」扩到 **23 条**，见下方补记；注释写明 `audit_log` / `login_log` 有意不级联、审计留旧名）；用户行更新与全部级联放进同一 `tx()`。
 - `server/src/routes/settings.js`：`GET /api/rooms` 一次取全量库存按 `room_id` 在 JS 分组（items 带 roomId，字段名保持不变）；`PUT /api/rooms/:id` 的「清空 + 重灌」整体走 `tx()`，返回 before/after 快照，审计移至事务提交后写（审计失败不阻断、也不回滚已提交库存）。
 
 **验证**：新增 `server/test/integrity.test.mjs` 6 项——B-1 库存替换中途失败整体回滚（房间名 + 旧库存保留）；B-2 `GET /api/rooms` 聚合回归；B-3 改名级联三列 + 既有级联不回归 + 审计留旧名；B-4 建行/改号撞号 409 且唯一索引存在；B-5 六组索引齐全；B-6 子进程模拟历史库含重复编号——迁移不崩溃、跳过唯一索引并输出告警。先红后绿，最终 `node --test test/p0.test.mjs test/integrity.test.mjs` **23/23 全绿**。重启真实服务（7800）后真库端到端 **17/17 全过**：临时用户改名后 `ai_token.created_by` / `upload_file.uploaded_by` / `accession.last_modified_by` 三列同步为新名；建行撞号 409（`existingId` 指向直插行）、改号撞既有编号 CIP-001 409；临时房间写入 1 件库存后，第二次替换带非法 quantity 返回 500，房间名与旧库存（E2E-OK ×5）原样保留；`GET /api/rooms` 聚合正确；真库 7 个索引（唯一 + 6 组）全部存在。临时用户/令牌/上传/种质/房间均已清理（清理后直查计数全 0）。
 
-**备注（范围外，未纳入本次）**：库里还有其他存 username 的列（`excel_upload.uploaded_by`、`dist_request.created_by`、`dist_order.handler`、`work_order.created_by`、`cryo_record.operator`、`subculture_event.operator`、`accession_omics.created_by` 等），是否一并纳入改名级联待用户决定。审查其余整改包（C RBAC 收口 / D print-agent 加固 / E 前端性能 / F 工程治理）按顺序排期。
+**补记——改名级联补全（2026-12-01）**：按用户指示把库中剩余存 login username 的列全部纳入级联，`RENAME_CASCADE_SQL` 由 8 条扩至 **23 条**，新增 15 条：
+
+- 审批流：`intro_request.created_by`、`intro_approval.approver`、`dist_request.created_by`、`dist_approval.approver`
+- 工单 / 巡检：`work_order.created_by`、`work_order_assignee.assigned_by`、`inspection_task.created_by`、`inspection_record.username`
+- 业务留痕：`operation_record_review.reviewer`、`record_time_correction.corrected_by`、`cryo_record.operator`、`cryo_alarm.resolved_by`
+- 文件 / 导入 / 种质：`excel_upload.uploaded_by`、`accession_omics.created_by`
+- 登录锁定：`login_lock.username`（锁定状态必须跟随账号，否则改名即可绕过仍在生效的锁定）
+
+**有意排除的列**（不级联，`auth.js` 注释已写明理由）：`audit_log.username` / `login_log.username` 是审计留痕，保留历史原名、不可篡改（沿用既有原则）；`dist_order.handler` / `subculture_event.operator` 经核对路由绑定均为界面手填自由文本（经手人/操作员可任意填写），不是登录名引用，按用户名去改会误伤手工数据。
+
+**补记验证**：新增测试 B-7（`integrity.test.mjs`）——临时用户 `ren5` 改名 `ren6` 前直插 15 张表各一行 + `login_log` 行，改名后逐列断言级联成功、审计两表保持旧名；先红后绿（初跑报 `excel_upload.uploaded_by 未级联`），最终全量 `node --test test/p0.test.mjs test/integrity.test.mjs` **24/24 全绿**。重启真实服务后真库端到端 **22/22 全过**：15 个新登记列全部跟随改名，`dist_order.handler` / `subculture_event.operator` 两处自由文本保持原值，`login_log` / `audit_log` 保持旧名，临时数据清理后直查计数全 0。
+
+**备注（范围外，后续排期）**：审查其余整改包（C RBAC 收口 / D print-agent 加固 / E 前端性能 / F 工程治理）按顺序排期。

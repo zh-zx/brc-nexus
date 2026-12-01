@@ -98,7 +98,7 @@ verify_*.py / shots_*.py     根目录：Python API/UI 验证脚本与截图对�
 19. 数据库管理台 SQL 控制台：`user / ai_token / login_log / audit_log / login_lock` 五表只读（`DENY_CRUD`）；DDL、多语句、`ATTACH`、`VACUUM`、危险 PRAGMA 一律拒绝；写操作二次确认并写审计。
 20. 巡检「指派给我」过滤在 **JS 侧**做（历史原因：sql.js 不支持相关子查询里的 `json_each`，会返回空结果）—— 不要改回 SQL 过滤。
 20b. **数据完整性包 B（v2.19，2026-12-01）**：`accession.primary_id` 唯一索引是**防御式迁移**——`schema.js` 启动时先查重复，有重复则告警跳过建索引（不静默删数、不阻断启动），清理重复后重启自动补建；POST/PUT `/api/accessions` 撞号回 409，INSERT 的 try/catch 兜住并发窗口。dbadmin SQL 控制台直插/改号撞号会报唯一约束错误，属预期行为。
-20c. **改名级联登记表**：凡存 username 的列必须登记进 `routes/auth.js` 的 `RENAME_CASCADE_SQL`（当前 8 条）；`audit_log` / `login_log` 有意不级联（审计留旧名）。漏登 = 改名后出现悬空引用。
+20c. **改名级联登记表**：凡存 username 的列必须登记进 `routes/auth.js` 的 `RENAME_CASCADE_SQL`（当前 **23 条**，2026-12-01 已全库补齐）；`audit_log` / `login_log` 有意不级联（审计留旧名）；`dist_order.handler`、`subculture_event.operator` 是界面手填自由文本不是登录名引用，不级联；`login_lock.username` 必须级联（否则改名可绕过仍生效的锁定）。漏登 = 改名后出现悬空引用。
 20d. **房间库存替换必须整体事务**：`PUT /api/rooms/:id` 的「清空+重灌」走 `tx()`，审计在事务提交后写——审计失败不回滚已提交库存。别再拆回逐条裸写。
 20e. `GET /api/rooms` 已去 N+1（一次查全量 inventory 在 JS 分组，items 带 roomId）；不要改回逐房间查询。
 

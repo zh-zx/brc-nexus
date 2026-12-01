@@ -1273,9 +1273,9 @@ v2.5 引入「以我为中心」的入口：每个用户类型登录后进入**�
 
 - `server/src/routes/settings.js`：GET 对非 admin 过滤敏感键（`/token|secret|passw(or)?d|api[_-]?key/i`）；admin 保持全量（设置页要编辑）。非 admin 页面只用 `data_source_mode` 等非敏感键，功能不受影响。
 - `server/src/routes/uploads.js`：`ALLOWED_UPLOAD_EXTS` 扩展名白名单（png/jpg/jpeg/gif/webp/bmp/heic/pdf/xlsx/xls/csv/docx/doc/pptx/ppt/txt/zip），其余 400 并回 `allowed` 列表；`server/src/index.js` 的 `/uploads/` 静态服务加 `X-Content-Type-Options: nosniff`，并对 html/svg/xml/js 等危险扩展名回沙箱 CSP（防**存量**文件）。
-- `server/src/routes/dbadmin.js`：新增 `WRITE_TABLE_RE` 解析写语句目标表，命中 `DENY_CRUD` 五表 → 403；解析不出表名 fail-closed（400）。
+- `server/src/routes/dbadmin.js`：新增 `WRITE_TABLE_RE` 解析写语句目标表，命中 `DENY_CRUD` 五表 → 403；带 schema/引号前缀（如 `UPDATE "main"."user"`）与大小写变体（如 `Audit_Log`）同样命中；解析不出表名 fail-closed（400）。
 - `server/src/routes/print.js`：`POST /api/print` 拒绝 `external`（`isExternal`，此前全项目 0 处使用）与 `regulator`（`readOnlyGuard`）；操作员/审批员/admin 不受影响。
 
-**验证**：新增 4 条 SEC 用例（先红后绿）；`node --test server/test/p0.test.mjs` **17/17 全绿**；重启真实服务（7800）真库端到端 **16/16 全过**——admin 可见 `ai_api_token`、监管方看不到任何 `*token*` 键且仍拿到 `data_source_mode`；`evil.html` 上传被拒、`ok.png` 放行后已清理；SQL 控制台 `DELETE audit_log` 与 `UPDATE "user"` 均 403 且审计表行数不变；监管方提交打印 403 且 `print_job` 行数不变；`/uploads/` 响应带 `nosniff`。临时 E2E 用户与上传文件均已清理。
+**验证**：新增 4 条 SEC 用例（先红后绿）；`node --test server/test/p0.test.mjs` **17/17 全绿**；重启真实服务（7800）真库端到端 **16/16 全过**——admin 可见 `ai_api_token`、监管方看不到任何 `*token*` 键且仍拿到 `data_source_mode`；`evil.html` 上传被拒、`ok.png` 放行后已清理；SQL 控制台 `DELETE audit_log` 与 `UPDATE "user"` 均 403 且审计表行数不变，`UPDATE "main"."user"` / `DELETE FROM Audit_Log` 等绕过形态亦 403、合法写仍 200；监管方提交打印 403 且 `print_job` 行数不变；`/uploads/` 响应带 `nosniff`。临时 E2E 用户与上传文件均已清理。
 
 **备注**：白名单不含 svg/xml/html 等可内联执行类型，将来确需 SVG 附件须先评估再放行；存量已上传的危险扩展名未物理删除（下载不受影响，只是浏览器不再内联执行）。审查其余意见见「六十八」的计划（数据完整性 / RBAC 收口 / print-agent 加固 / 前端性能 / 工程治理）。

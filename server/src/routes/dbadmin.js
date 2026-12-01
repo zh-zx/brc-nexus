@@ -69,7 +69,13 @@ function classify(sql) {
 // v2.19 安全（P0）：DENY_CRUD 此前只拦行级编辑（/api/dbadmin/row），SQL 控制台传 confirm:true
 // 即可 DELETE FROM audit_log / UPDATE user —— 写语句现在也按目标表拦截。
 // 解析不出的写语句一律拒绝（fail-closed）；单引号标识符不支持，会因解析不出表名被拒。
-const WRITE_TABLE_RE = /\b(?:insert(?:\s+or\s+\w+)?\s+into|replace\s+into|update(?:\s+or\s+\w+)?|delete\s+from)\s+(?:"([^"]+)"|`([^`]+)`|\[([^\]]+)\]|([A-Za-z_][\w.]*))/gi;
+// 目标表也覆盖带 schema/引号前缀的形态（如 UPDATE "main"."user"），否则换个写法就能绕过；
+// SQLite 表名大小写不敏感，比对前统一转小写。
+const ID_PART = String.raw`(?:"([^"]+)"|` + '`([^`]+)`' + String.raw`|\[([^\]]+)\]|([A-Za-z_][\w.]*))`;
+const WRITE_TABLE_RE = new RegExp(
+  String.raw`\b(?:insert(?:\s+or\s+\w+)?\s+into|replace\s+into|update(?:\s+or\s+\w+)?|delete\s+from)\s+(?:${ID_PART}\s*\.\s*)?${ID_PART}`,
+  'gi'
+);
 
 function writeTargetTables(sql) {
   // 剔除字符串字面量与行注释，避免把值里的词误认成表名
@@ -78,7 +84,8 @@ function writeTargetTables(sql) {
   let m;
   WRITE_TABLE_RE.lastIndex = 0;
   while ((m = WRITE_TABLE_RE.exec(stripped))) {
-    const raw = m[1] || m[2] || m[3] || m[4] || '';
+    // 前 1-4 组是可选 schema 前缀（忽略），后 4 组才是目标表
+    const raw = m[5] || m[6] || m[7] || m[8] || '';
     const name = raw.split('.').pop().trim();
     if (name) tables.push(name);
   }
@@ -90,7 +97,7 @@ function assertWritableWrite(sql) {
   if (!tables.length) {
     throw Object.assign(new Error('无法解析写语句的目标表，已拒绝执行'), { statusCode: 400 });
   }
-  const denied = tables.filter(t => DENY_CRUD.has(t));
+  const denied = tables.filter(t => DENY_CRUD.has(t.toLowerCase()));
   if (denied.length) {
     throw Object.assign(new Error(`该表不允许通过 SQL 控制台修改：${denied.join(', ')}`), { statusCode: 403 });
   }

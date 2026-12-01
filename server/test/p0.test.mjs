@@ -439,6 +439,18 @@ test('SEC-3 SQL 控制台：写语句命中 DENY_CRUD 表必须 403，普通表�
   });
   assert.equal(denied2.statusCode, 403, 'UPDATE user 必须被拒绝');
 
+  // 绕过边角：带 schema 前缀的引号标识符、大小写变体
+  const denied3 = await app.inject({
+    method: 'POST', url: '/api/dbadmin/query', headers: adminHeaders(),
+    payload: { sql: "UPDATE \"main\".\"user\" SET status = 'disabled' WHERE id = '__never__'", confirm: true },
+  });
+  assert.equal(denied3.statusCode, 403, 'UPDATE "main"."user" 不能绕过 DENY_CRUD');
+  const denied4 = await app.inject({
+    method: 'POST', url: '/api/dbadmin/query', headers: adminHeaders(),
+    payload: { sql: "DELETE FROM Audit_Log WHERE id = '__never__'", confirm: true },
+  });
+  assert.equal(denied4.statusCode, 403, '大小写变体 Audit_Log 不能绕过 DENY_CRUD');
+
   const allowed = await app.inject({
     method: 'POST', url: '/api/dbadmin/query', headers: adminHeaders(),
     payload: { sql: 'DELETE FROM operator WHERE 0 = 1', confirm: true },

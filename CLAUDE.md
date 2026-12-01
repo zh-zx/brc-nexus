@@ -3,7 +3,7 @@
 ## 硬红线（Hard Rules，违反任意一条视为任务失败，禁止提交）
 
 > 2026-12-01 用户下发的强约束，原文落录于此处（最顶部）。**先遵守，再动手。**
-> 现状差距（如实记录，修复已归入整改包）：红线 1 的 `server/src/middleware/routePolicy.js` 尚未创建（现行权限散在各路由 handler）；红线 3 的 `print-agent/main.js` 当前仍是 `nodeIntegration: true` / `contextIsolation: false` + `executeJavaScript` 模板拼接（归包 D）；红线 5 的 SQL 控制台当前放行 `DENY_CRUD` 五表之外的写操作（二次确认 + 写审计），尚未收敛为只读。差距清零前，新代码一律按红线执行。
+> 现状差距（如实记录，修复已归入整改包）：红线 1 **已清零**（2026-12-01 包 C：`server/src/middleware/routePolicy.js` 已创建并接管全部 `/api/` 路由，`server/test/route-policy.test.mjs` 做全路由双向比对）；红线 3 的 `print-agent/main.js` 当前仍是 `nodeIntegration: true` / `contextIsolation: false` + `executeJavaScript` 模板拼接（归包 D）；红线 5 的 SQL 控制台当前放行 `DENY_CRUD` 五表之外的写操作（二次确认 + 写审计），尚未收敛为只读。差距清零前，新代码一律按红线执行。
 
 ### 安全与权限
 1. 禁止新建仅挂 `authMiddleware` 却未显式声明角色权限的写路由；所有新路由必须在 `server/src/middleware/routePolicy.js` 登记允许角色，并补齐角色矩阵测试。
@@ -23,12 +23,12 @@
 11. 任何 Bug 修复必须采用「先写必失败的复现测试 → 再修代码 → 测试转绿」的顺序，不允许口头声称已修复。
 12. 任何变更完成后必须跑通：`cd server && node --test` 与 `cd client && npm run build`，并贴出实际终端输出。
 
-## 机器硬门禁（第 2 层，待建，2026-12-01 记录）
+## 机器硬门禁（第 2 层，2026-12-01 记录）
 
-> 目标：让违规在测试/CI 里直接红灯，而不是靠自觉；放进 `npm test` 与 GitHub Actions。三项均未建，按序落地：
-1. **全路由权限防漏测试** `server/test/route-guard.test.mjs`：Fastify 启动后用 `app.printRoutes()` 或 `onRoute` 钩子枚举全部已注册 `(METHOD, URL)`，对照白名单表（哪些公开 / 各角色可调）；新路由忘配权限或忘补测试 → 直接红灯。
-2. **违禁词静态检查** `scripts/lint-guardrails.mjs`（约 20 行 Node）：扫到 `nodeIntegration:\s*true` 报错；`server/src/routes/` 下裸 `DELETE FROM` 不在白名单表则告警/报错；硬编码版本号多处不一致报错；根目录新出现 `verify_*.py` 报错。
-3. **测试永远只跑临时隔离库**：所有后端测试统一像 `p0.test.mjs` 一样用 `os.tmpdir()` 建临时 SQLite，绝不碰生产 `server/data/brc.db`。
+> 目标：让违规在测试/CI 里直接红灯，而不是靠自觉；放进 `npm test` 与 GitHub Actions。
+1. **全路由权限防漏测试** ✅ 已落地（2026-12-01 包 C）：`server/test/route-policy.test.mjs`——Fastify `onRoute` 钩子收集全部已注册 `(METHOD, URL)`（`app.routeRegistry`），与 `routePolicy.js` 的 `ROUTE_POLICIES` 双向比对；漏登记 / 过期登记 / 写方法滥放 external 或 regulator → 红灯。新路由忘配权限，`node --test` 必红。
+2. **违禁词静态检查** `scripts/lint-guardrails.mjs`（待建，约 20 行 Node）：扫到 `nodeIntegration:\s*true` 报错；`server/src/routes/` 下裸 `DELETE FROM` 不在白名单表则告警/报错；硬编码版本号多处不一致报错；根目录新出现 `verify_*.py` 报错。
+3. **测试永远只跑临时隔离库**（已执行）：所有后端测试统一像 `p0.test.mjs` 一样用 `os.tmpdir()` 建临时 SQLite，绝不碰生产 `server/data/brc.db`。
 
 ## SPEC-001：分发任务单联动扣减库存（已实施，2026-12-01）
 
@@ -136,7 +136,7 @@ verify_*.py / shots_*.py     根目录：Python API/UI 验证脚本与截图对�
 2. **v2.7 数据库引擎迁移**：`sql.js`（内存库 + 5s 整库写盘）→ `node:sqlite` 原生 SQLite + WAL。原因是即时落盘、崩溃零丢失、大量附件下检索性能；旧 `brc.db` 是标准 SQLite 文件，直接打开，**无需数据迁移**。
 3. **备份用 `VACUUM INTO`**：WAL 下 `copyFileSync` 不安全，`VACUUM INTO` 产出一致性快照且能被任意 SQLite 工具打开。
 4. **删除策略在应用层做，不重建 SQLite 外键**（用户决策）。策略集 `block / cascade / revoke / audit` 定义在 `db/refs.js`，完整性扫描、删除拦截、孤儿对账三处共用。
-5. **权限双层**：v2.12 起设置页「可见性矩阵」（界面层，可配置，按用户类型）+ 接口层硬防线（不可配置，Excel 导入/整库导出/手动备份/操作员字典等仅 admin）。
+5. **权限双层**：v2.12 起设置页「可见性矩阵」（界面层，可配置，按用户类型）+ 接口层硬防线（不可配置）；v2.19 包 C 起硬防线升级为**声明式全路由白名单**——`middleware/routePolicy.js` 是权限单一事实源，全局 `onRequest` 守卫对未登记 `/api/` 路由 fail-closed 500，handler 内既有判断保留为第二道防线（Excel 导入/整库导出/手动备份/操作员字典等仍仅 admin）。
 6. **AI 双通道**：REST 网关 `POST /api/ai/query` + MCP `POST /mcp`（streamable HTTP，JSON-RPC，**不开 SSE**）。令牌角色化，服务端是最终裁决者——客户端伪造工具列表一律 403。MCP Server 启动时调 `GET /api/ai/tools` 只注册作用域内工具。
 7. **MCP 提交申请与手工/向导同构**：`source='mcp'`、`created_by=令牌名`，同一审批流、同一 35 上限与黑名单。
 8. **标签打印所见即所得**：设计器渲染 `labelsHtml` 原样交给打印代理渲染；旧版文本+二维码仅作兜底。
@@ -184,6 +184,7 @@ verify_*.py / shots_*.py     根目录：Python API/UI 验证脚本与截图对�
 23. `authMiddleware` 每次都回查 `user` 行：账号被删或 `status` 为 `disabled`/`pending`，JWT 立刻失效。
 24. 角色判定在 `middleware/permissions.js`：`admin` / `user_type = operator|approver|regulator|external`。`canApprove` = admin 或 approver；`readOnlyGuard` 只挡 regulator。
 24b. **安全包 A（v2.19，2026-12-01）**：`GET /api/settings` 对非 admin 脱敏 token/secret/password/api_key 键（勿移除，设置页依赖 admin 全量）；`/api/uploads` 走 `ALLOWED_UPLOAD_EXTS` 白名单（新增类型先评估可执行性，**不要加回 svg/html/xml**）；`/uploads/` 静态响应带 nosniff + 危险扩展名沙箱 CSP；SQL 控制台写语句按目标表拦 `DENY_CRUD`（解析不出表名 fail-closed，与踩坑点 19 的承诺一致）；`POST /api/print` 拒绝 external/regulator。
+24c. **声明式权限登记（v2.19 包 C，2026-12-01）**：任何新路由（含 `/mcp`、`/ws/*`、静态挂载）必须在 `server/src/middleware/routePolicy.js` 的 `ROUTE_POLICIES` 登记 `kind`（public/token/roles）+ `allow` + `note`；漏登记 = 运行时恒 500 `ROUTE_POLICY_MISSING`（fail-closed）+ `node --test` 红灯（C-1 双向比对）。删除/改名路由要同步删登记项，否则过期登记同样红灯（确需保留的条件路由标 `optional: true`）。写方法放行 `external` 必须标 `externalOk`、放行 `regulator` 必须标 `readOnlyOk`（C-2 强制）；`HEAD` 按对应 `GET` 策略解析。`authMiddleware` 顶部的 `if (request.user) return;` 短路依赖 policyGuard 先行验签——若调整钩子顺序，停用账号回查语义不得丢失（C-4f 锁定）。
 
 **前端**
 25. Tailwind 摇树：`.t-input` / `.t-card` 若无 JSX 直接引用会被编译剔除，真实样式由别名 `.glass-input { @apply t-input }` / `.glass-panel { @apply t-card }` 承载。verify 脚本断言的是 `.glass-input`，不是 `.t-input`。

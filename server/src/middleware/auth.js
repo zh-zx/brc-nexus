@@ -61,6 +61,9 @@ export function verifyToken(token) {
 }
 
 export async function authMiddleware(request, reply) {
+  // v2.19 包 C：policyGuard（onRequest）已验签并回查过账号状态时直接复用，
+  // 避免同一请求两次 JWT 验签 + 两次 user 行回查。
+  if (request.user) return;
   const authHeader = request.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return reply.status(401).send({ error: '未登录，请先登录' });

@@ -10,6 +10,7 @@ import { initDb, saveDb, backupDb } from './db/connection.js';
 import { runMigrations } from './db/schema.js';
 import { applyPendingRestore } from './db/restore.js';
 import { getSettingBool, getSettingInt } from './db/settings.js';
+import { policyGuard } from './middleware/routePolicy.js';
 import authRoutes from './routes/auth.js';
 import accessionRoutes from './routes/accessions.js';
 import excelRoutes from './routes/excel.js';
@@ -136,6 +137,14 @@ export async function buildApp({ integrityWarnings = null } = {}) {
     }
   });
 
+  // v2.19 包 C：RBAC 收口——onRoute 收集全部已注册路由，供机器硬门禁测试与
+  // middleware/routePolicy.js 做双向比对（新路由漏登记权限 → 测试红灯）。
+  fastify.decorate('routeRegistry', []);
+  fastify.addHook('onRoute', (route) => {
+    const methods = Array.isArray(route.method) ? route.method : [route.method];
+    for (const m of methods) fastify.routeRegistry.push({ method: m, url: route.url });
+  });
+
   // 全局错误处理器：统一 500 JSON（不泄露堆栈），服务不崩
   fastify.setErrorHandler((err, request, reply) => {
     const status = err.statusCode && err.statusCode >= 400 && err.statusCode < 500 ? err.statusCode : 500;
@@ -152,6 +161,10 @@ export async function buildApp({ integrityWarnings = null } = {}) {
     origin: true,
     credentials: true
   });
+
+  // v2.19 包 C：全局 onRequest 权限守卫（位于 CORS 之后，保证 401/403 响应也带 CORS 头）。
+  // 只接管 /api/ 前缀；未登记路由 fail-closed 500，见 middleware/routePolicy.js。
+  fastify.addHook('onRequest', policyGuard);
 
   // Multipart for file uploads（大小上限可配置：upload.max_mb）
   const maxMb = Math.max(1, getSettingInt('upload.max_mb', 30));

@@ -1335,3 +1335,26 @@ v2.5 引入「以我为中心」的入口：每个用户类型登录后进入**�
 - 重启真实服务（7800）真库端到端 **13/13 全过**（临时行 + 真实 API，跑前 `VACUUM INTO` 快照）：pending 400 / 不足 409 / 正常扣减与审计 / 冻存 5→3 行保留 / GET 详情 `stockDeducted` / 撤销回加 / 重复撤销 409 / 冻存撤销回 5；结束清理后直查计数全 0。
 
 **明确不做**（沿用 SPEC-001 边界）：库存预留/锁库、物流接口对接、前端主题样式调整；冻存来源出库本期界面选择器未覆盖（走 API 传 `source:'freezer'`）。
+
+## 七十、RBAC 收口包 C：声明式全路由权限登记 + 5 角色越权矩阵（v2.19 生产就绪，2026-12-01）
+
+**由来**：v2.19 生产就绪审查指出包 C 缺位——权限判断散落在各路由 handler，`permissions.js` 的 `isExternal` 全项目仅打印路由使用 1 次；`accessions` POST/PUT、`rooms` POST/PUT、`templates` 与 `traits` 写、`freezer` 入库/移库/出库、`workorders` 状态流转等接口只挂 `authMiddleware`，任何登录用户（含监管方、外部申请者）都能写；`GET /api/intro/requests/:id` 无归属校验，任意登录用户可读他人申请。硬红线 1 要求所有新路由必须在 `middleware/routePolicy.js` 登记允许角色并补角色矩阵测试。
+
+**做了什么**：
+
+- 新建 `server/src/middleware/routePolicy.js`（权限单一事实源）：
+  - `ROUTE_POLICIES` 全量登记 175+ 条路由（含 `/mcp`、`/ws/print-agent`、`/uploads/*`、SPA 静态），每条 `kind: public | token | roles` + `allow` 身份列表 + 说明；写方法放行 external 必须标 `externalOk`、放行 regulator 必须标 `readOnlyOk`。
+  - 解析器精确优先、`:param` 通配、`HEAD` 按 `GET` 解析；`effectiveIdentity()` 统一身份口径（admin 优先，未知 user_type 按 operator）。
+  - `policyGuard` 作为全局 `onRequest` 钩子：只接管 `/api/` 前缀；未登记路由 **fail-closed 500**（`ROUTE_POLICY_MISSING`）；未登录 401；身份不在 `allow` → 403「当前角色无权执行此操作」。
+- `server/src/index.js`：`decorate('routeRegistry', [])` + `onRoute` 钩子收集全部已注册路由（供双向比对测试）；`onRequest` 守卫注册在 CORS 之后（401/403 响应同样带 CORS 头）。
+- `server/src/middleware/auth.js`：`authMiddleware` 增加 `request.user` 短路——policyGuard 已验签并回查账号状态时不再重复两次 JWT 验签 + user 行回查；停用账号回查语义不变（C-4f 锁定）。
+- `server/src/routes/intro.js`：`GET /api/intro/requests/:id` 归属收口——admin/approver/regulator 可读全部（审批/监督需要），其余仅本人创建（他人 403）。
+- 权限口径（矩阵摘要）：业务读面 `admin/operator/approver/regulator`（不含 external）；常规业务写 `admin/operator`；审批动作 `admin/approver`；管理面（用户、AI 令牌、设置、备份、dbadmin、Excel、房间/模板/性状/培养基字典、工单创建、审批流配置、检疫）仅 `admin`；监管方在全部业务写路由上被拒；外部申请者仅开放本人相关面（申请创建/编辑/追踪、附件上传、消息、个人设置/资料、登出）。
+
+**验证**：
+
+- 新增 `server/test/route-policy.test.mjs` 10 项（先红后绿）：C-1 已注册路由 ↔ 登记表**双向比对**（含 SPEC-001 新增的 `POST /api/dist/orders/:id/reverse`，漏登记/过期登记均红灯）；C-2 登记表自检（身份合法、写路由不滥用 externalOk/readOnlyOk）；C-3 穷举矩阵（每条 roles 路由未登录 401、`allow` 之外身份一律 403，策略层拦截不执行 handler）；C-4a–f 代表端点正反用例（种质写、房间/性状/模板收口、打印、external 读面、intro 明细归属、停用账号）。
+- `cd server && node --test` **43/43 全绿**（含 p0 24 项、integrity 与 SPEC-001 的 dist-stock 9 项）；`cd client && npm run build` 成功。
+- 重启真实服务（7800，真库）端到端 **31/31 全过**：fail-closed 探针、匿名 401、admin 登录、临时 operator/approver/regulator/external 四身份矩阵抽查（读面放行/拒绝、写面收口）、临时用户清理。
+
+**明确不做 / 边界**：不改各 handler 内既有个体判断（保留为第二道防线，双层防御）；不实现外部申请者前端（架构决策 11 的访问方式未定）；`GET /api/dist/requests/:id` 归属校验由 SPEC-001 负责，本包不重复改；`GET /api/settings` 对 external 仍放行（脱敏在 handler 内做）；`GET /uploads/*` 静态服务保持公开（文件内容安全依赖上传白名单 + nosniff/CSP）。

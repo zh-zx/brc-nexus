@@ -90,6 +90,14 @@ export default async function introRoutes(fastify) {
   fastify.get('/api/intro/requests/:id', { preHandler: [authMiddleware] }, async (request, reply) => {
     const req = get('SELECT * FROM intro_request WHERE id = ?', [request.params.id]);
     if (!req) return reply.status(404).send({ error: '未找到申请' });
+    // v2.19 包 C（RBAC 收口）：明细读的归属边界——admin/审批人/监管方可见全部（审批与监督需要），
+    // 其余仅本人创建的申请。列表接口已有同样过滤，这里补齐直达明细的旁路。
+    const canReadAll = request.user.role === 'admin'
+      || request.user.user_type === 'approver'
+      || request.user.user_type === 'regulator';
+    if (!canReadAll && req.created_by !== request.user.username) {
+      return reply.status(403).send({ error: '无权查看该申请' });
+    }
     const approvals = all('SELECT * FROM intro_approval WHERE request_id = ? ORDER BY stage, created_at', [req.id]);
     const quarantine = all('SELECT * FROM quarantine_record WHERE request_id = ? ORDER BY created_at DESC', [req.id]);
     const uploads = all('SELECT * FROM upload_file WHERE ref_table = ? AND ref_id = ? ORDER BY created_at DESC', ['intro_request', req.id]);

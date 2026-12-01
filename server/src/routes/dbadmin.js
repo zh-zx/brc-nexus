@@ -7,8 +7,10 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { v4 as uuidv4 } from 'uuid';
 
-// v2.8：数据库可视化管理台（仅 admin）——可执行只读 SQL；写操作需二次确认并记入审计日志。
-// 安全边界：单语句、拒绝 DDL/DANGEROUS PRAGMA/ATTACH 等、敏感列打码、写操作审计。
+// v2.8：数据库可视化管理台（仅 admin）。
+// v2.19 红线收口（2026-12-01）：SQL 控制台收敛为**只读**——只允许 SELECT / EXPLAIN / 安全 PRAGMA，
+// 任何 INSERT/UPDATE/DELETE 一律 403（硬红线 5）。数据修改走界面或行级编辑接口（下方 rowCrud）。
+// 安全边界：单语句、拒绝 DDL/DANGEROUS PRAGMA/ATTACH 等、敏感列打码。
 // v2.9：行级增删改（/api/dbadmin/row）——全部参数化、二次确认、FK 反向删除保护、敏感列不可写、审计。
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -63,44 +65,7 @@ function classify(sql) {
   }
   if (REJECT_PREFIX.test(t)) throw new Error('不允许执行 DDL/系统语句，请通过系统界面操作');
   if (WRITE_PREFIX.test(t)) return 'write';
-  throw new Error('仅支持 SELECT / PRAGMA / INSERT / UPDATE / DELETE');
-}
-
-// v2.19 安全（P0）：DENY_CRUD 此前只拦行级编辑（/api/dbadmin/row），SQL 控制台传 confirm:true
-// 即可 DELETE FROM audit_log / UPDATE user —— 写语句现在也按目标表拦截。
-// 解析不出的写语句一律拒绝（fail-closed）；单引号标识符不支持，会因解析不出表名被拒。
-// 目标表也覆盖带 schema/引号前缀的形态（如 UPDATE "main"."user"），否则换个写法就能绕过；
-// SQLite 表名大小写不敏感，比对前统一转小写。
-const ID_PART = String.raw`(?:"([^"]+)"|` + '`([^`]+)`' + String.raw`|\[([^\]]+)\]|([A-Za-z_][\w.]*))`;
-const WRITE_TABLE_RE = new RegExp(
-  String.raw`\b(?:insert(?:\s+or\s+\w+)?\s+into|replace\s+into|update(?:\s+or\s+\w+)?|delete\s+from)\s+(?:${ID_PART}\s*\.\s*)?${ID_PART}`,
-  'gi'
-);
-
-function writeTargetTables(sql) {
-  // 剔除字符串字面量与行注释，避免把值里的词误认成表名
-  const stripped = sql.replace(/'([^']|'')*'/g, "''").replace(/--[^\n]*/g, ' ');
-  const tables = [];
-  let m;
-  WRITE_TABLE_RE.lastIndex = 0;
-  while ((m = WRITE_TABLE_RE.exec(stripped))) {
-    // 前 1-4 组是可选 schema 前缀（忽略），后 4 组才是目标表
-    const raw = m[5] || m[6] || m[7] || m[8] || '';
-    const name = raw.split('.').pop().trim();
-    if (name) tables.push(name);
-  }
-  return tables;
-}
-
-function assertWritableWrite(sql) {
-  const tables = writeTargetTables(sql);
-  if (!tables.length) {
-    throw Object.assign(new Error('无法解析写语句的目标表，已拒绝执行'), { statusCode: 400 });
-  }
-  const denied = tables.filter(t => DENY_CRUD.has(t.toLowerCase()));
-  if (denied.length) {
-    throw Object.assign(new Error(`该表不允许通过 SQL 控制台修改：${denied.join(', ')}`), { statusCode: 403 });
-  }
+  throw new Error('仅支持 SELECT / EXPLAIN / PRAGMA 查询');
 }
 
 // 跨表引用关系已移至 ../db/refs.js（FK_REFS，单一事实源）。
@@ -285,27 +250,21 @@ export default async function dbAdminRoutes(fastify) {
     return { columns: cols, rows, total: normalizeValue(get(`SELECT COUNT(*) AS c FROM ${quoteIdent(table)}`)?.c) || 0 };
   });
 
-  // SQL 执行：只读直接放行；写操作需 confirm 并审计
+  // SQL 执行：只读（v2.19 红线 5）——SELECT / EXPLAIN / 安全 PRAGMA；任何写语句 403
   fastify.post('/api/dbadmin/query', pre, async (request, reply) => {
-    const { sql, confirm } = request.body || {};
+    const { sql } = request.body || {};
     try {
       assertSingleStatement(sql);
       const kind = classify(sql);
-      if (kind === 'write') {
-        if (confirm !== true) {
-          return reply.status(400).send({ error: 'WRITE_CONFIRM_REQUIRED', message: '该语句会修改数据，请二次确认' });
-        }
-        assertWritableWrite(sql);
+      if (kind !== 'read') {
+        return reply.status(403).send({
+          error: 'READONLY_CONSOLE',
+          message: 'SQL 控制台为只读，仅允许 SELECT / EXPLAIN / PRAGMA 查询；数据修改请使用界面或行级编辑',
+        });
       }
       const stmt = getDb().prepare(sql);
-      if (kind === 'read') {
-        const rows = stmt.all().slice(0, MAX_RESULT_ROWS).map(maskRow);
-        return { kind, rows, count: rows.length };
-      }
-      const r = stmt.run();
-      const changes = Number(r.changes || 0);
-      audit(request, 'EXEC_SQL', { sql: sql.slice(0, 2000), changes });
-      return { kind, changes, lastInsertRowid: r.lastInsertRowid == null ? null : Number(r.lastInsertRowid) };
+      const rows = stmt.all().slice(0, MAX_RESULT_ROWS).map(maskRow);
+      return { kind, rows, count: rows.length };
     } catch (e) {
       return reply.status(e.statusCode || 400).send({ error: e.message });
     }

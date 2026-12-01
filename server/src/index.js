@@ -19,10 +19,10 @@ import settingsRoutes from './routes/settings.js';
 import traitRoutes from './routes/traits.js';
 import queryRoutes from './routes/query.js';
 import aiRoutes from './routes/ai.js';
-import operationRoutes from './routes/operations.js';
+import operationRoutes, { scanOperationOverdue } from './routes/operations.js';
 import freezerRoutes from './routes/freezer.js';
-import introRoutes from './routes/intro.js';
-import distRoutes from './routes/dist.js';
+import introRoutes, { checkIntroReminders } from './routes/intro.js';
+import distRoutes, { checkDistReminders } from './routes/dist.js';
 import uploadRoutes from './routes/uploads.js';
 import usersRoutes from './routes/users.js';
 import messagesRoutes from './routes/messages.js';
@@ -109,6 +109,16 @@ async function main() {
   // 巡检周期续接扫描（60s tick，闹钟式：完成一轮自动生成下一轮）
   setInterval(() => {
     try { checkInspectionRenewal(); } catch (e) { console.error('[inspection-renewal] error:', e.message); }
+  }, 60000);
+  // v2.19 红线 7：提醒类消息从 GET 路由移到后台扫描（60s tick，pushMessage 自带同日去重）
+  setInterval(() => {
+    try { checkIntroReminders(); } catch (e) { console.error('[intro-reminders] error:', e.message); }
+  }, 60000);
+  setInterval(() => {
+    try { scanOperationOverdue(); } catch (e) { console.error('[operation-overdue] error:', e.message); }
+  }, 60000);
+  setInterval(() => {
+    try { checkDistReminders(); } catch (e) { console.error('[dist-reminders] error:', e.message); }
   }, 60000);
 
   // 组装 Fastify 应用（不监听端口）；main() 负责 initDb/自检后调用，测试用 fastify.inject 直接注入。
@@ -250,24 +260,8 @@ export async function buildApp({ integrityWarnings = null } = {}) {
     };
   });
 
-  // Serve uploaded files (MUST be registered before the client static wildcard below)
-  const uploadsDir = path.join(__dirname, '../data/uploads');
-  if (fs.existsSync(uploadsDir)) {
-    await fastify.register(fastifyStatic, {
-      root: uploadsDir,
-      prefix: '/uploads/',
-      decorateReply: false, // 避免与客户端静态注册重复添加 sendFile 装饰器
-      // v2.19 安全（P0）：上传侧已有扩展名白名单，这里再加一层防存量——
-      // 历史落盘的危险扩展名不再让浏览器按猜测内联渲染脚本（nosniff + 沙箱 CSP）。
-      setHeaders: (res, filePath) => {
-        res.setHeader('X-Content-Type-Options', 'nosniff');
-        const ext = path.extname(filePath).toLowerCase();
-        if (['.html', '.htm', '.svg', '.xml', '.xhtml', '.js', '.mjs'].includes(ext)) {
-          res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
-        }
-      },
-    });
-  }
+  // v2.19 红线 4：/uploads/ 不再做匿名静态托管——历史文件一律经 GET /api/uploads/file/:storedName 鉴权下载。
+  // （旧挂载点此关闭；存量危险扩展名文件也不会再被同源内联执行。）
 
   // Serve static client files in production
   const clientDist = path.join(__dirname, '../../client/dist');
@@ -279,6 +273,9 @@ export async function buildApp({ integrityWarnings = null } = {}) {
     });
     // SPA fallback
     fastify.setNotFoundHandler((request, reply) => {
+      if (request.url.startsWith('/uploads/')) {
+        return reply.status(404).send({ error: 'Not found' });
+      }
       if (!request.url.startsWith('/api/') && !request.url.startsWith('/ws/')) {
         return reply.sendFile('index.html');
       }

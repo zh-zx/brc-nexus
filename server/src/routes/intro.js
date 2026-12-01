@@ -52,6 +52,33 @@ function mapQ(r) {
   };
 }
 
+// v2.19 红线 7：提醒的「读」与「推消息」分离——GET 只读返回列表；
+// 写 sys_message 统一由 index.js 的 60s 后台扫描器调用 checkIntroReminders() 完成。
+function quarantineReminderRows() {
+  const days = getSettingInt('intro.quarantine_reminder_days', 7);
+  return all(`SELECT * FROM quarantine_record WHERE status = 'quarantining' AND end_date != '' AND date(end_date) <= date('now', '+' || ? || ' day') ORDER BY end_date ASC`, [days]);
+}
+
+function qualificationReminderRows() {
+  const days = getSettingInt('intro.qualification_expiry_days', 30);
+  return all(
+    `SELECT * FROM intro_request WHERE qualification_expiry != '' AND qualification_expiry IS NOT NULL
+     AND status NOT IN ('rejected','approved')
+     AND date(qualification_expiry) >= date('now')
+     AND date(qualification_expiry) <= date('now', '+' || ? || ' day') ORDER BY qualification_expiry ASC`,
+    [days],
+  );
+}
+
+export function checkIntroReminders() {
+  for (const row of quarantineReminderRows()) {
+    pushMessage({ role: 'admin', type: 'quarantine_expiry', title: '隔离检疫即将到期', title_en: 'Quarantine Expiring', body: `隔离批次 ${row.batch_no} 将于 ${row.end_date} 到期`, body_en: `Quarantine ${row.batch_no} ends ${row.end_date}`, ref_table: 'quarantine_record', ref_id: row.id });
+  }
+  for (const row of qualificationReminderRows()) {
+    pushMessage({ role: 'admin', type: 'qualification_expiry', title: '引进主体资质即将到期', title_en: 'Qualification Expiring', body: `${row.applicant_org}（${row.req_no}）资质将于 ${row.qualification_expiry} 到期`, body_en: `${row.applicant_org} (${row.req_no}) qualification expires ${row.qualification_expiry}`, ref_table: 'intro_request', ref_id: row.id });
+  }
+}
+
 export default async function introRoutes(fastify) {
   // ---- 审批流配置（可自定义） ----
   fastify.get('/api/intro/approval-flow', { preHandler: [authMiddleware] }, async (request, reply) => {
@@ -206,28 +233,13 @@ export default async function introRoutes(fastify) {
   });
 
   // 隔离到期提醒（结束日期在配置窗口内且未完成）——窗口可配置（intro.quarantine_reminder_days）
+  // v2.19 红线 7：只读；消息由 checkIntroReminders() 后台扫描器生成
   fastify.get('/api/intro/quarantine/reminders', { preHandler: [authMiddleware] }, async (request, reply) => {
-    const days = getSettingInt('intro.quarantine_reminder_days', 7);
-    const rows = all(`SELECT * FROM quarantine_record WHERE status = 'quarantining' AND end_date != '' AND date(end_date) <= date('now', '+' || ? || ' day') ORDER BY end_date ASC`, [days]);
-    for (const row of rows) {
-      pushMessage({ role: 'admin', type: 'quarantine_expiry', title: '隔离检疫即将到期', title_en: 'Quarantine Expiring', body: `隔离批次 ${row.batch_no} 将于 ${row.end_date} 到期`, body_en: `Quarantine ${row.batch_no} ends ${row.end_date}`, ref_table: 'quarantine_record', ref_id: row.id });
-    }
-    return { reminders: rows.map(mapQ) };
+    return { reminders: quarantineReminderRows().map(mapQ) };
   });
 
   // 主体资质到期提醒（intro.qualification_expiry_days 窗口内即将到期）
   fastify.get('/api/intro/qualification/reminders', { preHandler: [authMiddleware] }, async (request, reply) => {
-    const days = getSettingInt('intro.qualification_expiry_days', 30);
-    const rows = all(
-      `SELECT * FROM intro_request WHERE qualification_expiry != '' AND qualification_expiry IS NOT NULL
-       AND status NOT IN ('rejected','approved')
-       AND date(qualification_expiry) >= date('now')
-       AND date(qualification_expiry) <= date('now', '+' || ? || ' day') ORDER BY qualification_expiry ASC`,
-      [days],
-    );
-    for (const row of rows) {
-      pushMessage({ role: 'admin', type: 'qualification_expiry', title: '引进主体资质即将到期', title_en: 'Qualification Expiring', body: `${row.applicant_org}（${row.req_no}）资质将于 ${row.qualification_expiry} 到期`, body_en: `${row.applicant_org} (${row.req_no}) qualification expires ${row.qualification_expiry}`, ref_table: 'intro_request', ref_id: row.id });
-    }
-    return { reminders: rows.map(mapReq) };
+    return { reminders: qualificationReminderRows().map(mapReq) };
   });
 }

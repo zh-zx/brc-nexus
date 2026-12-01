@@ -431,29 +431,41 @@ export default async function distRoutes(fastify) {
   });
 
   // ---- 超期提醒（已批准但长期无回传；宽限天数可配置 dist.tracking_grace_days） ----
+  // v2.19 红线 7：GET 只读；写 sys_message 由后台扫描器 checkDistReminders() 完成
   fastify.get('/api/dist/reminders', { preHandler: [authMiddleware] }, async (request, reply) => {
-    const grace = getSettingInt('dist.tracking_grace_days', 7);
-    const rows = all("SELECT * FROM dist_request WHERE status = 'approved'");
-    const reminders = [];
-    for (const r of rows) {
-      const last = get('SELECT MAX(report_at) as m FROM dist_tracking WHERE request_id = ?', [r.id]);
-      let overdue = true;
-      if (r.duration_days && last?.m) {
-        const days = (Date.now() - new Date(last.m).getTime()) / 86400000;
-        overdue = days > (r.duration_days + grace);
-      } else if (!r.duration_days && last?.m) {
-        overdue = false;
-      }
-      if (overdue) {
-        reminders.push({ ...mapReq(r), lastReportAt: last?.m || null });
-        pushMessage({
-          role: 'admin', type: 'dist_overdue', title: '分发使用进度超期', title_en: 'Distribution Overdue',
-          body: `申请 ${r.req_no}（${r.applicant}）超过约定使用周期${grace ? `宽限 ${grace} 天` : ''}未回传使用进度`,
-          body_en: `Request ${r.req_no} (${r.applicant}) has not reported usage${grace ? ` after ${grace}-day grace` : ''}`,
-          ref_table: 'dist_request', ref_id: r.id,
-        });
-      }
-    }
-    return { reminders };
+    const { items } = collectDistReminders();
+    return { reminders: items.map(({ req, lastReportAt }) => ({ ...mapReq(req), lastReportAt })) };
   });
+}
+
+// 提醒计算（读取与扫描器共用）
+function collectDistReminders() {
+  const grace = getSettingInt('dist.tracking_grace_days', 7);
+  const rows = all("SELECT * FROM dist_request WHERE status = 'approved'");
+  const items = [];
+  for (const r of rows) {
+    const last = get('SELECT MAX(report_at) as m FROM dist_tracking WHERE request_id = ?', [r.id]);
+    let overdue = true;
+    if (r.duration_days && last?.m) {
+      const days = (Date.now() - new Date(last.m).getTime()) / 86400000;
+      overdue = days > (r.duration_days + grace);
+    } else if (!r.duration_days && last?.m) {
+      overdue = false;
+    }
+    if (overdue) items.push({ req: r, lastReportAt: last?.m || null });
+  }
+  return { grace, items };
+}
+
+// 后台扫描器入口（index.js 每 60s 调用）：计算并推送提醒
+export function checkDistReminders() {
+  const { grace, items } = collectDistReminders();
+  for (const { req: r } of items) {
+    pushMessage({
+      role: 'admin', type: 'dist_overdue', title: '分发使用进度超期', title_en: 'Distribution Overdue',
+      body: `申请 ${r.req_no}（${r.applicant}）超过约定使用周期${grace ? `宽限 ${grace} 天` : ''}未回传使用进度`,
+      body_en: `Request ${r.req_no} (${r.applicant}) has not reported usage${grace ? ` after ${grace}-day grace` : ''}`,
+      ref_table: 'dist_request', ref_id: r.id,
+    });
+  }
 }

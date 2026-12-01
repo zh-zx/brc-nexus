@@ -6,6 +6,12 @@ export function validateTraitCode(code) {
   return get('SELECT * FROM trait_def WHERE code = ?', [code]);
 }
 
+// v2.19 红线 9：数值比较前先排除 NULL / '' / 非数字字符串。
+// SQLite 的 CAST('' AS REAL)=0、CAST('abc' AS REAL)=0，若不守卫，未填写的性状会被当成 0 命中筛选。
+export function numericCastGuard(expr) {
+  return `(${expr} IS NOT NULL AND (typeof(${expr}) IN ('integer','real') OR (typeof(${expr}) = 'text' AND ${expr} != '' AND ${expr} GLOB '*[0-9]*' AND ${expr} NOT GLOB '*[^0-9.eE+-]*')))`;
+}
+
 // Build a single WHERE clause fragment for one trait condition.
 // Values are always bound params; the trait code is validated against trait_def
 // so the interpolated json_extract key is safe.
@@ -25,7 +31,7 @@ export function buildConditionClause(trait, cond, params) {
     const num = Number(value);
     if (Number.isNaN(num)) return null;
     params.push(num);
-    return `CAST(${expr} AS REAL) ${ops[op]} ?`;
+    return `(${numericCastGuard(expr)} AND CAST(${expr} AS REAL) ${ops[op]} ?)`;
   }
 
   if (op === 'eq') { params.push(value); return `${expr} = ?`; }
@@ -118,7 +124,7 @@ export function buildBitableFilterClause(cond, fieldTypes, params) {
     const num = Number(value);
     if (Number.isNaN(num)) return null;
     params.push(num);
-    return `CAST(${expr} AS REAL) ${cmp[op]} ?`;
+    return `(${numericCastGuard(expr)} AND CAST(${expr} AS REAL) ${cmp[op]} ?)`;
   }
   if (op === 'eq') { params.push(value); return `${expr} = ?`; }
   if (op === 'neq') { params.push(value); return `(${expr} != ? OR ${expr} IS NULL)`; }

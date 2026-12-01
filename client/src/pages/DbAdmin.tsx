@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useApp } from '../context/AppContext';
 import { api } from '../api';
 import { t } from '../utils';
-import { Database, Table2, Terminal, HardDriveDownload, HardDrive, ShieldCheck, RefreshCw, Play, AlertTriangle, CheckCircle2, X, ChevronRight, Wrench } from 'lucide-react';
+import { Database, Table2, Terminal, HardDriveDownload, HardDrive, ShieldCheck, RefreshCw, Play, AlertTriangle, CheckCircle2, ChevronRight, Wrench } from 'lucide-react';
 import VisualDbBrowser from '../lib/VisualDbBrowser';
 
 const DbAdmin: React.FC = () => {
@@ -17,7 +17,6 @@ const DbAdmin: React.FC = () => {
   const [sql, setSql] = useState('');
   const [sqlResult, setSqlResult] = useState<any>(null);
   const [sqlError, setSqlError] = useState('');
-  const [pendingSql, setPendingSql] = useState<string | null>(null);
   const [integrity, setIntegrity] = useState<any>(null);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState('');
@@ -40,19 +39,16 @@ const DbAdmin: React.FC = () => {
     } catch (e: any) { setMsg(e.message); }
   };
 
-  const runSql = async (withConfirm: boolean) => {
-    setSqlError(''); setSqlResult(null); setPendingSql(null);
+  // v2.19 红线 5：SQL 控制台只读，不再有「写操作二次确认」流程
+  const runSql = async () => {
+    setSqlError(''); setSqlResult(null);
     if (!sql.trim()) return;
     setBusy(true);
     try {
-      const r = await api.dbQuery(sql, withConfirm);
-      if (r.error === 'WRITE_CONFIRM_REQUIRED') {
-        setPendingSql(sql);
-      } else {
-        setSqlResult(r);
-      }
+      const r = await api.dbQuery(sql);
+      setSqlResult(r);
     } catch (e: any) {
-      setSqlError(e.message);
+      setSqlError(e.body?.message || e.message);
     } finally {
       setBusy(false);
     }
@@ -186,7 +182,7 @@ const DbAdmin: React.FC = () => {
             placeholder="SELECT * FROM accession LIMIT 10;"
             className="w-full font-mono text-xs glass-input rounded-xl px-4 py-3" />
           <div className="flex gap-3">
-            <button onClick={() => runSql(false)} disabled={busy} className="btn-primary px-5 py-2 rounded-lg text-sm font-bold disabled:opacity-60">
+            <button onClick={() => runSql()} disabled={busy} className="btn-primary px-5 py-2 rounded-lg text-sm font-bold disabled:opacity-60">
               <Play className="w-4 h-4 inline mr-1" />{t('dbadmin.run', language)}
             </button>
             <button onClick={() => setSql('')} className="px-4 py-2 rounded-lg bg-gray-100 hover:bg-gray-200 text-gray-600 text-sm font-medium">{t('dbadmin.clear', language)}</button>
@@ -196,28 +192,22 @@ const DbAdmin: React.FC = () => {
 
           {sqlResult && (
             <div className="rounded-xl border border-gray-100 overflow-hidden">
-              {sqlResult.kind === 'read' ? (
-                sqlResult.rows.length === 0 ? (
-                  <div className="p-6 text-center text-gray-400 text-sm">{t('dbadmin.noRows', language)}</div>
-                ) : (
-                  <div className="overflow-auto max-h-[400px] custom-scrollbar">
-                    <table className="w-full text-xs">
-                      <thead><tr className="bg-gray-50 text-gray-400">
-                        {Object.keys(sqlResult.rows[0]).map(c => <th key={c} className="px-3 py-2 text-left font-bold whitespace-nowrap">{c}</th>)}
-                      </tr></thead>
-                      <tbody>
-                        {sqlResult.rows.map((r, i) => (
-                          <tr key={i} className="border-t border-gray-50 text-gray-600">
-                            {Object.entries(r).map(([k, v]) => <td key={k} className="px-3 py-2 whitespace-nowrap max-w-[240px] truncate">{v === null || v === undefined ? 'NULL' : String(v)}</td>)}
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )
+              {sqlResult.rows.length === 0 ? (
+                <div className="p-6 text-center text-gray-400 text-sm">{t('dbadmin.noRows', language)}</div>
               ) : (
-                <div className="px-4 py-3 text-sm text-green-700 font-medium flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4" />{t('dbadmin.changed', language)}: {sqlResult.changes ?? 0} {sqlResult.lastInsertRowid != null ? ` · lastID=${sqlResult.lastInsertRowid}` : ''}
+                <div className="overflow-auto max-h-[400px] custom-scrollbar">
+                  <table className="w-full text-xs">
+                    <thead><tr className="bg-gray-50 text-gray-400">
+                      {Object.keys(sqlResult.rows[0]).map(c => <th key={c} className="px-3 py-2 text-left font-bold whitespace-nowrap">{c}</th>)}
+                    </tr></thead>
+                    <tbody>
+                      {sqlResult.rows.map((r: any, i: number) => (
+                        <tr key={i} className="border-t border-gray-50 text-gray-600">
+                          {Object.entries(r).map(([k, v]) => <td key={k} className="px-3 py-2 whitespace-nowrap max-w-[240px] truncate">{v === null || v === undefined ? 'NULL' : String(v)}</td>)}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
               )}
             </div>
@@ -292,23 +282,6 @@ const DbAdmin: React.FC = () => {
         </div>
       )}
 
-      {/* 写操作二次确认弹窗 */}
-      {pendingSql && (
-        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4 animate-fade-in">
-          <div className="bg-white rounded-2xl w-full max-w-md p-6 animate-scale-in">
-            <div className="flex items-center justify-between mb-3">
-              <h3 className="font-bold text-red-600 flex items-center gap-2"><AlertTriangle className="w-5 h-5" />{t('dbadmin.confirmTitle', language)}</h3>
-              <button onClick={() => setPendingSql(null)} className="p-1.5 rounded-lg hover:bg-gray-100 text-gray-400"><X className="w-4 h-4" /></button>
-            </div>
-            <p className="text-sm text-gray-600 mb-3">{t('dbadmin.confirmHint', language)}</p>
-            <pre className="bg-gray-50 rounded-xl p-3 text-xs font-mono text-gray-700 overflow-auto max-h-40 mb-5">{pendingSql}</pre>
-            <div className="flex gap-3">
-              <button onClick={() => setPendingSql(null)} className="flex-1 px-4 py-2.5 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-600 text-sm font-medium">{t('nav.cancel', language)}</button>
-              <button onClick={() => runSql(true)} disabled={busy} className="flex-1 px-4 py-2.5 rounded-xl bg-red-500 hover:bg-red-600 text-white text-sm font-bold disabled:opacity-60">{t('dbadmin.confirmExecute', language)}</button>
-            </div>
-          </div>
-        </div>
-      )}
         </>
       )}
     </div>

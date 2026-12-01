@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useApp } from '../context/AppContext';
-import { api } from '../api';
+import { api, openUpload } from '../api';
+import AuthImage from '../components/AuthImage';
 import { t } from '../utils';
 import {
   Plus, X, Send, Play, Ban, Trash2, Pencil, Camera, LayoutGrid, List,
@@ -765,10 +766,9 @@ const Orders: React.FC = () => {
                   {r.photos?.length > 0 && (
                     <div className="flex flex-wrap gap-1.5 mt-2">
                       {r.photos.map((p: any) => (
-                        <a key={p.id} href={`/uploads/${p.stored_name}`} target="_blank" rel="noreferrer"
-                          className="block w-14 h-14 rounded-lg overflow-hidden border border-gray-100 hover:shadow-md transition-shadow">
-                          <img src={`/uploads/${p.stored_name}`} alt={p.original_name} className="w-full h-full object-cover" />
-                        </a>
+                        <AuthImage key={p.id} storedName={p.stored_name} alt={p.original_name}
+                          onClick={() => openUpload(p.stored_name)}
+                          className="w-14 h-14 rounded-lg object-cover border border-gray-100 hover:shadow-md transition-shadow cursor-pointer" />
                       ))}
                     </div>
                   )}
@@ -803,10 +803,9 @@ const Orders: React.FC = () => {
             <div className="flex flex-wrap gap-2">
               {(detail.photos || []).length === 0 && <p className="text-xs text-gray-400 bg-white/60 rounded-xl p-3">{t('orders.noData', language)}</p>}
               {(detail.photos || []).map((p: any) => (
-                <a key={p.id} href={`/uploads/${p.stored_name}`} target="_blank" rel="noreferrer"
-                  className="block w-20 h-20 rounded-lg overflow-hidden border border-gray-100 hover:shadow-md transition-shadow">
-                  <img src={`/uploads/${p.stored_name}`} alt={p.original_name} className="w-full h-full object-cover" />
-                </a>
+                <AuthImage key={p.id} storedName={p.stored_name} alt={p.original_name}
+                  onClick={() => openUpload(p.stored_name)}
+                  className="w-20 h-20 rounded-lg object-cover border border-gray-100 hover:shadow-md transition-shadow cursor-pointer" />
               ))}
             </div>
           </div>

@@ -46,7 +46,8 @@ function buildRecordFilter(query, user) {
 }
 
 // 超时检查：每批次按时间排序，上一步完成后 due_days + 宽限 内未做下一步 → 提醒
-function checkOverdue() {
+// v2.19 红线 7：默认只计算（GET 用）；写 sys_message 交给后台扫描器 scanOperationOverdue()
+function checkOverdue({ notify = false } = {}) {
   const grace = getSettingInt('op.overdue_reminder_days', 1);
   const rows = all('SELECT * FROM operation_record ORDER BY module, batch_id, event_at');
   const byBatch = {};
@@ -70,11 +71,18 @@ function checkOverdue() {
       });
       const zh = `批次 ${last.batch_id} 的「${step.title}」已完成 ${dueDays} 天仍未进行下一步操作（宽限 ${grace} 天），请尽快处理`;
       const en = `Batch ${last.batch_id}: "${step.title}" finished ${dueDays} days ago with no next step (grace ${grace}d). Please process.`;
-      pushMessage({ user_id: last.user_id, type: 'op_overdue', title: '操作步骤超时', title_en: 'Operation Overdue', body: zh, body_en: en, ref_table: 'operation_record', ref_id: last.id });
-      pushMessage({ role: 'admin', type: 'op_overdue', title: '操作步骤超时', title_en: 'Operation Overdue', body: zh, body_en: en, ref_table: 'operation_record', ref_id: last.id });
+      if (notify) {
+        pushMessage({ user_id: last.user_id, type: 'op_overdue', title: '操作步骤超时', title_en: 'Operation Overdue', body: zh, body_en: en, ref_table: 'operation_record', ref_id: last.id });
+        pushMessage({ role: 'admin', type: 'op_overdue', title: '操作步骤超时', title_en: 'Operation Overdue', body: zh, body_en: en, ref_table: 'operation_record', ref_id: last.id });
+      }
     }
   }
   return overdue;
+}
+
+// 后台扫描器入口（index.js 每 60s 调用）：计算并推送提醒
+export function scanOperationOverdue() {
+  return checkOverdue({ notify: true });
 }
 
 export default async function operationRoutes(fastify) {

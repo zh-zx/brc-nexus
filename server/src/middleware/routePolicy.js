@@ -226,6 +226,7 @@ export const ROUTE_POLICIES = [
   // ---- 上传附件 ----
   { method: 'POST', path: '/api/uploads', kind: 'roles', allow: APPLICANT, externalOk: true, note: '上传附件（扩展名白名单；外部申请者需附材料）' },
   { method: 'GET', path: '/api/uploads', kind: 'roles', allow: ALL, note: '附件元数据读取' },
+  { method: 'GET', path: '/api/uploads/file/:storedName', kind: 'roles', allow: ALL, note: '附件下载（v2.19 红线 4：鉴权 + nosniff；原 /uploads 静态托管已关闭）' },
   { method: 'DELETE', path: '/api/uploads/:id', kind: 'roles', allow: APPLICANT, externalOk: true, note: '删除附件（handler 限本人或 admin）' },
 
   // ---- 工单 ----
@@ -249,7 +250,6 @@ export const ROUTE_POLICIES = [
 
   // ---- 静态资源 / WebSocket（非 /api 前缀；守卫不拦截，登记仅为双向比对完整） ----
   { method: 'GET', path: '/ws/print-agent', kind: 'token', optional: true, note: '打印代理 WebSocket（握手时 checkPrintAgentToken 校验）' },
-  { method: 'GET', path: '/uploads/*', kind: 'public', optional: true, note: '上传文件静态服务（nosniff + 危险扩展名沙箱 CSP）' },
   { method: 'GET', path: '/*', kind: 'public', optional: true, note: 'client/dist 静态与 SPA fallback' },
 ];
 

@@ -17,6 +17,23 @@ const ALLOWED_UPLOAD_EXTS = new Set([
   '.pdf', '.xlsx', '.xls', '.csv', '.docx', '.doc', '.pptx', '.ppt', '.txt', '.zip',
 ]);
 
+// v2.19 红线 4：下载响应由扩展名派生 MIME（不信任上传时记录的 mime），仅图片/PDF 内联预览，其余强制下载
+const MIME_BY_EXT = {
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
+  '.webp': 'image/webp', '.bmp': 'image/bmp', '.heic': 'image/heic',
+  '.pdf': 'application/pdf',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.xls': 'application/vnd.ms-excel',
+  '.csv': 'text/csv; charset=utf-8',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.doc': 'application/msword',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  '.ppt': 'application/vnd.ms-powerpoint',
+  '.txt': 'text/plain; charset=utf-8',
+  '.zip': 'application/zip',
+};
+const INLINE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.heic', '.pdf']);
+
 export default async function uploadRoutes(fastify) {
   // 上传附件（文件存 data/uploads/，元数据存 upload_file 表）
   fastify.post('/api/uploads', { preHandler: [authMiddleware] }, async (request, reply) => {
@@ -64,6 +81,27 @@ export default async function uploadRoutes(fastify) {
         createdAt: r.created_at,
       })),
     };
+  });
+
+  // 附件下载（v2.19 红线 4）：取代原 /uploads/ 匿名静态托管，一律鉴权 + nosniff。
+  // 只认 upload_file.stored_name（服务端生成），不拼接用户输入，杜绝路径穿越。
+  fastify.get('/api/uploads/file/:storedName', { preHandler: [authMiddleware] }, async (request, reply) => {
+    const storedName = String(request.params.storedName || '');
+    const row = get('SELECT * FROM upload_file WHERE stored_name = ?', [storedName]);
+    if (!row) return reply.status(404).send({ error: '未找到文件' });
+    const root = path.resolve(UPLOAD_DIR);
+    const full = path.resolve(root, row.stored_name);
+    if (!full.startsWith(root + path.sep) || !fs.existsSync(full)) {
+      return reply.status(404).send({ error: '文件不存在或已被清理' });
+    }
+    const ext = path.extname(row.stored_name).toLowerCase();
+    const mime = MIME_BY_EXT[ext] || 'application/octet-stream';
+    const inline = INLINE_EXTS.has(ext);
+    const filename = encodeURIComponent(row.original_name || row.stored_name);
+    reply.header('Content-Type', mime);
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('Content-Disposition', `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${filename}`);
+    return reply.send(fs.createReadStream(full));
   });
 
   fastify.delete('/api/uploads/:id', { preHandler: [authMiddleware] }, async (request, reply) => {

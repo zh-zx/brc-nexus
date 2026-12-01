@@ -1404,3 +1404,54 @@ v2.5 引入「以我为中心」的入口：每个用户类型登录后进入**�
 - 真实出纸未验证（E2E 故意用不存在打印机名），需在接热敏打印机的实机上补一次真机验收。
 - 打印队列里 33 条历史 `pending` 任务（旧链路坏掉时沉积）未自动重发，保持原状；如需补打由界面重发。
 - `electron-builder` 打包未跑（`npm run dist` 需在目标机执行）；令牌轮换 UI 未做，当前换令牌 = 服务端设置 + 代理端改动后各自重启。
+
+## 七十二、红线收口包：R4 下载鉴权 / R5 SQL 控制台只读 / R7 GET 不写库 / R9 数值空值守卫（v2.19 生产就绪，2026-12-01）
+
+**由来**：v2.19 生产就绪审查按《硬红线 12 条》逐条对照，剩四条硬差距：
+
+- 红线 4：`server/data/uploads` 通过 `@fastify/static` 以 `/uploads/*` 同源公开托管，任何知道文件名的人可匿名下载，上传内容与业务数据之间没有鉴权边界；
+- 红线 5：SQL 控制台只拦 `DENY_CRUD` 五表，其余表仍可 `INSERT / UPDATE / DELETE`——带二次确认和审计也算放行写操作；
+- 红线 7：`/api/intro/quarantine/reminders`、`/api/intro/qualification/reminders`、`/api/operations/overdue`、`/api/dist/reminders` 四个 GET 内部调用 `pushMessage()` 写 `sys_message`，刷新页面即产生写操作；
+- 红线 9：`buildConditionClause` / `buildBitableFilterClause` 的数字比较直接 `CAST(... AS REAL)`，`NULL`、`''`、`'abc'` 会被当成 0 命中 `lt` 等条件。
+
+**做了什么**：
+
+- R4 下载鉴权：
+  - `server/src/index.js` 删除 `/uploads/` 的 `@fastify/static` 挂载；`notFoundHandler` 对 `/uploads/` 前缀返回 404 JSON（旧外链明确失效，不再泄露文件是否存在）。
+  - `server/src/routes/uploads.js` 新增 `GET /api/uploads/file/:storedName`：`authMiddleware` 鉴权 → 按 `upload_file.stored_name` 查库 → 规范化路径并校验未逃逸 `UPLOAD_DIR` → 按扩展名派生 MIME（未知一律 `application/octet-stream`）→ **恒发 `X-Content-Type-Options: nosniff`** → 图片/PDF `inline`，其余 `attachment`，文件名用 `filename*=UTF-8''…` 兼容中文 → 流式返回。
+  - `server/src/middleware/routePolicy.js` 登记新路由（`kind:'roles'`，`allow: ALL`），删除 `/uploads/*` 公开条目。
+  - 前端不再把 JWT 拼进 URL：`client/src/api.ts` 新增 `fetchUploadBlob` / `openUpload`（fetch + Bearer → Blob → objectURL，60s 后 revoke）；新建 `client/src/components/AuthImage.tsx`；`Operations.tsx`、`Orders.tsx`、`IntroApproval.tsx` 的 `<img src="/uploads/...">` / `<a href>` 全部改为鉴权加载 / 点击打开。
+- R5 SQL 控制台只读：
+  - `server/src/routes/dbadmin.js` 删除写目标表白名单与 `assertWritableWrite`；`POST /api/dbadmin/query` 对 `classify() !== 'read'` 一律 403 `READONLY_CONSOLE`，只允许 SELECT / EXPLAIN / PRAGMA。
+  - 行级编辑 `POST /api/dbadmin/row` 保留（独立功能，带 confirm 与审计），不属于 SQL 控制台旁路。
+  - `DbAdmin.tsx` 删除写操作二次确认弹窗与写结果分支；`utils.ts` 的 `sqlHint` 改为只读说明。
+  - `p0.test.mjs` 的 SEC-3 断言同步新契约：普通表写也必须 403。
+- R7 提醒 GET 只读：
+  - `intro.js`：抽出 `quarantineReminderRows()` / `qualificationReminderRows()`，两个 GET 只返回列表；新增导出 `checkIntroReminders()` 负责 `pushMessage()`。
+  - `operations.js`：`checkOverdue({ notify })`，GET 传默认 `false`；新增导出 `scanOperationOverdue()`。
+  - `dist.js`：GET 改用只读 `collectDistReminders()`；新增导出 `checkDistReminders()`。
+  - `index.js` 在 `main()` 里新增 3 个 60s `setInterval`（`[intro-reminders]` / `[operation-overdue]` / `[dist-reminders]`，各自 try/catch），推送节奏与原有 `checkWorkOrderOverdue` 一致；同日去重逻辑不变。
+- R9 数值空值守卫：
+  - `query.js` 新增导出 `numericCastGuard(expr)`：`typeof(expr) IN ('integer','real')`，或 `typeof(expr) = 'text'` 且非空、含数字、且不含数字/科学计数法以外的字符；`buildConditionClause` 与 `buildBitableFilterClause` 的所有数字比较统一先过守卫再 `CAST(... AS REAL)`。
+
+**验证**：
+
+- 先红后绿（新建 `server/test/redline.test.mjs`，4 组）：
+  - 初始红灯：R4 旧 `/uploads` 仍匿名可读；R5 `UPDATE` 返回 200 `changes:1`；R7 四个 GET 后 `sys_message` +5；R9 `lt 10` 命中空串/非数字行。
+  - 修复后四绿；全量 `cd server && node --test` **47/47 pass**（43 旧 + 4 新）。
+- `cd client && npm run build` 成功（`✓ built in 7.35s`，PWA generateSW，主 JS 3693 kB 为既有体积告警）。
+- 重启真实服务（7800，真库）E2E，关键返回原文：
+  - R5：`{"updateStatus":403,"updateError":"READONLY_CONSOLE","valueAfter":"keep"}`
+  - R7：四个 GET 均 200，`{"before":2953,"after":2953,"unchanged":true}`
+  - R4：`{"oldStaticStatus":404,"anonStatus":401,"authedStatus":200,"nosniff":"nosniff","contentType":"text/plain; charset=utf-8","disposition":"attachment; filename*=UTF-8''upload-test.txt"}`
+  - R9：真库 8 个数值性状暂无存量数据，插入临时空值/数值各一条后 `{"baseline":0,"afterInsert":1,"delta":1,"bitableDelta":1,"pass":true,"deleteStatuses":[200,200],"restoredToBaseline":true}`（空值未计入、数值计入；临时种质已删净）。
+- R5 临时 `app_setting` 行与 R9 临时种质均在脚本 finally 中清理，清理后计数回到基线。
+
+**明确不做 / 边界**：
+
+- `/uploads/` 旧地址全部失效：历史上贴出去的直链、外部文档里的图片链接、打印模板中的外链都要改走新接口或重新上传；这是红线 4 的预期代价。
+- PWA 会缓存旧主 JS：升级后需强制刷新或等 Service Worker 更新，否则前端仍可能请求旧 `/uploads/` 路径。
+- 四个提醒 GET 不再产生消息，改为后台每 60s 扫描一次：服务启动后最迟约 1 分钟出现当天的提醒推送；接口本身的「当前列表」仍实时计算、不受影响。
+- R9 只约束**比较过滤**；排序/分组里的 `CAST` 未改（排序已有空值排最后逻辑）。
+- 根目录 `verify_v28.py` / `verify_v29.py` 仍按旧行为断言「SQL 控制台对普通表写放行并可确认」，已过期；本次未改这些历史脚本，运行它们会得到预期的假红。
+- 范围外未动：print-agent 托盘常驻 / 关窗最小化、真机出纸验收、历史 33 条 pending 打印任务、令牌轮换 UI、electron-builder 打包。

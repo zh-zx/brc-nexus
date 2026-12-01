@@ -39,6 +39,24 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   return res.json();
 }
 
+// v2.19 红线 4：附件下载必须带鉴权头（原 /uploads/ 匿名静态直链已关闭）。
+// 先取 Blob 再用 object URL 展示/打开，避免把 JWT 拼进 URL。
+export async function fetchUploadBlob(storedName: string): Promise<Blob> {
+  const token = getToken();
+  const res = await fetch(`/api/uploads/file/${encodeURIComponent(storedName)}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (!res.ok) throw new Error('附件下载失败');
+  return res.blob();
+}
+
+export async function openUpload(storedName: string) {
+  const blob = await fetchUploadBlob(storedName);
+  const url = URL.createObjectURL(blob);
+  window.open(url, '_blank');
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
 // Auth
 export const api = {
   // Auth
@@ -701,8 +719,8 @@ export const api = {
   async dbTablePreview(table: string) {
     return request<{ columns: string[]; rows: any[]; total: number }>(`/api/dbadmin/tables/${encodeURIComponent(table)}`);
   },
-  async dbQuery(sql: string, confirm?: boolean) {
-    return request<any>('/api/dbadmin/query', { method: 'POST', body: JSON.stringify({ sql, confirm }) });
+  async dbQuery(sql: string) {
+    return request<any>('/api/dbadmin/query', { method: 'POST', body: JSON.stringify({ sql }) });
   },
   async dbExport() {
     const res = await fetch('/api/dbadmin/export', { headers: { Authorization: `Bearer ${getToken()}` } });

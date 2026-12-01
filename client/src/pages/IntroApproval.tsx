@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { useApp } from '../context/AppContext';
-import { api } from '../api';
+import { api, openUpload } from '../api';
 import { t } from '../utils';
 import { ArrowDownToLine, Plus, X, Check, Ban, Clock, FileText, Upload, ShieldAlert, CalendarClock, Trash2, RefreshCw, ChevronLeft } from 'lucide-react';
 
@@ -330,7 +330,7 @@ const IntroApproval: React.FC = () => {
               <h4 className="font-bold text-gray-700 mb-3 flex items-center gap-2"><FileText className="w-4 h-4 text-blue-500" /> {t('intro.docs', language)}</h4>
               <div className="flex flex-wrap gap-2 mb-3">
                 {files.map(f => (
-                  <a key={f.id} href={`/uploads/${f.storedName}`} target="_blank" rel="noreferrer" className="bg-white border border-gray-200 rounded-xl px-3 py-2 text-xs font-medium text-gray-700 hover:border-[#2e7d32] flex items-center gap-1.5">
+                  <a key={f.id} onClick={() => openUpload(f.storedName)} className="bg-white border border-gray-200 rounded-xl px-3 py-2 text-xs font-medium text-gray-700 hover:border-[#2e7d32] flex items-center gap-1.5 cursor-pointer">
                     <FileText className="w-3.5 h-3.5 text-[#2e7d32]" /> {f.originalName}
                     <span className="text-gray-400">({(f.size / 1024).toFixed(1)}KB)</span>
                   </a>

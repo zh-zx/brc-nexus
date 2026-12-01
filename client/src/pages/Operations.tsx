@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { useApp } from '../context/AppContext';
-import { api } from '../api';
+import { api, openUpload } from '../api';
+import AuthImage from '../components/AuthImage';
 import { t } from '../utils';
 import { Search, Download, Plus, Trash2, Save, ClipboardList, Settings, Lock, X, ChevronRight, Clock, Camera, MessageSquarePlus, FileText } from 'lucide-react';
 
@@ -577,9 +578,9 @@ const Operations: React.FC = () => {
                 <p className="text-gray-500 font-bold text-xs mb-2 flex items-center gap-1.5"><Camera className="w-4 h-4 text-blue-500" /> {t('ops.photos', language)}</p>
                 <div className="flex flex-wrap gap-2 mb-2">
                   {detail.photos?.map((p: any) => (
-                    <a key={p.id} href={`/uploads/${p.storedName}`} target="_blank" rel="noreferrer" className="block w-20 h-20 rounded-lg overflow-hidden border border-gray-100 hover:shadow-md transition-shadow">
-                      <img src={`/uploads/${p.storedName}`} alt={p.originalName} className="w-full h-full object-cover" />
-                    </a>
+                    <AuthImage key={p.id} storedName={p.storedName} alt={p.originalName}
+                      onClick={() => openUpload(p.storedName)}
+                      className="w-20 h-20 rounded-lg object-cover border border-gray-100 hover:shadow-md transition-shadow cursor-pointer" />
                   ))}
                   {!detail.photos?.length && <p className="text-xs text-gray-400">-</p>}
                 </div>

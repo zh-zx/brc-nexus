@@ -3,7 +3,7 @@
 ## 硬红线（Hard Rules，违反任意一条视为任务失败，禁止提交）
 
 > 2026-12-01 用户下发的强约束，原文落录于此处（最顶部）。**先遵守，再动手。**
-> 现状差距（如实记录，修复已归入整改包）：红线 1 **已清零**（2026-12-01 包 C：`server/src/middleware/routePolicy.js` 已创建并接管全部 `/api/` 路由，`server/test/route-policy.test.mjs` 做全路由双向比对）；红线 3 **已清零**（2026-12-01 包 D：print-agent 两个 BrowserWindow 均为 `nodeIntegration:false / contextIsolation:true / sandbox:true`，打印窗口另加 `javascript:false`，`executeJavaScript` 归零；WS 带 token、30s 心跳、1s→30s 退避、串行打印队列、原生 fetch 回写；服务端 `fastify.printAgent` 改挂根实例）；红线 5 的 SQL 控制台当前放行 `DENY_CRUD` 五表之外的写操作（二次确认 + 写审计），尚未收敛为只读。差距清零前，新代码一律按红线执行。
+> 现状差距（如实记录，修复已归入整改包）：红线 1 **已清零**（2026-12-01 包 C：`server/src/middleware/routePolicy.js` 已创建并接管全部 `/api/` 路由，`server/test/route-policy.test.mjs` 做全路由双向比对）；红线 3 **已清零**（2026-12-01 包 D：print-agent 两个 BrowserWindow 均为 `nodeIntegration:false / contextIsolation:true / sandbox:true`，打印窗口另加 `javascript:false`，`executeJavaScript` 归零；WS 带 token、30s 心跳、1s→30s 退避、串行打印队列、原生 fetch 回写；服务端 `fastify.printAgent` 改挂根实例）；红线 4/5/7/9 **已清零**（2026-12-01 红线收口包：`/uploads/` 静态托管删除，改鉴权下载接口 + 恒 nosniff；SQL 控制台收敛为只读；四个提醒 GET 不再写库、推送移入 60s 后台扫描器；数值过滤统一 `numericCastGuard()` 排除 NULL/''/非数字）。截至本次提交，12 条硬红线全部落地，后续新代码一律按红线执行。
 
 ### 安全与权限
 1. 禁止新建仅挂 `authMiddleware` 却未显式声明角色权限的写路由；所有新路由必须在 `server/src/middleware/routePolicy.js` 登记允许角色，并补齐角色矩阵测试。
@@ -107,7 +107,7 @@ node --test server/test/p0.test.mjs   # 后端集成测试（不需起服务）
 
 - 端口：server `7800`（`BRC_PORT`），client dev `5173`（vite 把 `/api`、`/ws` 代理到 7800）。
 - 数据库：`server/data/brc.db`（`BRC_DB_PATH` 可覆盖），WAL 模式，旁挂 `brc.db-wal` / `brc.db-shm`。
-- 其它数据：`server/data/uploads`（静态服务在 `/uploads/`）、`server/data/backups`、`server/data/.jwt-secret`（gitignore）、`server/data/.restore-pending.json`（恢复标记）。
+- 其它数据：`server/data/uploads`（**不对外静态托管**；经 `GET /api/uploads/file/:storedName` 鉴权下载）、`server/data/backups`、`server/data/.jwt-secret`（gitignore）、`server/data/.restore-pending.json`（恢复标记）。
 - 环境变量：`BRC_PORT`、`BRC_DB_PATH`、`BRC_LOG_LEVEL`、`BRC_DEBUG`（开启后 500 响应附 `detail`）、`JWT_SECRET`、`BRC_SERVER_URL` / `BRC_AGENT_TOKEN` / `BRC_AGENT_CONFIG`（print-agent；`BRC_AGENT_HEADLESS=1` 可无窗口跑 E2E）。
 - 生产模式：server 会静态托管 `client/dist`（`wildcard: true` 实时读盘）→ **重新构建前端后无需重启 server**，刷新浏览器即可。
 
@@ -172,7 +172,7 @@ verify_*.py / shots_*.py     根目录：Python API/UI 验证脚本与截图对�
 16. 删除种质/工单/房间一律走 `db/refs.js` 的 `guardedDelete()`，否则绕过 block 策略（种质有库存或冻存样本时**禁止删除**）。
 17. 备份→恢复是**两阶段**：`POST /api/dbadmin/restore` 只写 `data/.restore-pending.json` 标记，**必须重启 server 才生效**。见 `server/docs/backup-restore-runbook.md`。
 18. 自动备份默认**关闭**（`backup.enabled` 默认 false），需在设置里开；间隔/保留天数分别是 `backup.interval_hours`(24)、`backup.retention_days`(30)。
-19. 数据库管理台 SQL 控制台：`user / ai_token / login_log / audit_log / login_lock` 五表只读（`DENY_CRUD`）；DDL、多语句、`ATTACH`、`VACUUM`、危险 PRAGMA 一律拒绝；写操作二次确认并写审计。
+19. 数据库管理台 SQL 控制台**只读**（v2.19 红线收口）：一切写语句（含 `DENY_CRUD` 五表之外的普通表）一律 403 `READONLY_CONSOLE`；DDL、多语句、`ATTACH`、`VACUUM`、危险 PRAGMA 一律拒绝。行级编辑走 `POST /api/dbadmin/row`（独立功能，带 confirm + 审计），不是控制台的旁路。
 20. 巡检「指派给我」过滤在 **JS 侧**做（历史原因：sql.js 不支持相关子查询里的 `json_each`，会返回空结果）—— 不要改回 SQL 过滤。
 20b. **数据完整性包 B（v2.19，2026-12-01）**：`accession.primary_id` 唯一索引是**防御式迁移**——`schema.js` 启动时先查重复，有重复则告警跳过建索引（不静默删数、不阻断启动），清理重复后重启自动补建；POST/PUT `/api/accessions` 撞号回 409，INSERT 的 try/catch 兜住并发窗口。dbadmin SQL 控制台直插/改号撞号会报唯一约束错误，属预期行为。
 20c. **改名级联登记表**：凡存 username 的列必须登记进 `routes/auth.js` 的 `RENAME_CASCADE_SQL`（当前 **23 条**，2026-12-01 已全库补齐）；`audit_log` / `login_log` 有意不级联（审计留旧名）；`dist_order.handler`、`subculture_event.operator` 是界面手填自由文本不是登录名引用，不级联；`login_lock.username` 必须级联（否则改名可绕过仍生效的锁定）。漏登 = 改名后出现悬空引用。
@@ -184,8 +184,10 @@ verify_*.py / shots_*.py     根目录：Python API/UI 验证脚本与截图对�
 22. 令牌/密码明文**只显示一次**；`ai_token` 只存 sha256（`token_hash`），丢了只能重建，没有找回路径。
 23. `authMiddleware` 每次都回查 `user` 行：账号被删或 `status` 为 `disabled`/`pending`，JWT 立刻失效。
 24. 角色判定在 `middleware/permissions.js`：`admin` / `user_type = operator|approver|regulator|external`。`canApprove` = admin 或 approver；`readOnlyGuard` 只挡 regulator。
-24b. **安全包 A（v2.19，2026-12-01）**：`GET /api/settings` 对非 admin 脱敏 token/secret/password/api_key 键（勿移除，设置页依赖 admin 全量）；`/api/uploads` 走 `ALLOWED_UPLOAD_EXTS` 白名单（新增类型先评估可执行性，**不要加回 svg/html/xml**）；`/uploads/` 静态响应带 nosniff + 危险扩展名沙箱 CSP；SQL 控制台写语句按目标表拦 `DENY_CRUD`（解析不出表名 fail-closed，与踩坑点 19 的承诺一致）；`POST /api/print` 拒绝 external/regulator。
+24b. **安全包 A（v2.19，2026-12-01）**：`GET /api/settings` 对非 admin 脱敏 token/secret/password/api_key 键（勿移除，设置页依赖 admin 全量）；`/api/uploads` 走 `ALLOWED_UPLOAD_EXTS` 白名单（新增类型先评估可执行性，**不要加回 svg/html/xml**）；**`/uploads/` 静态托管已删除**（红线收口），下载统一走 `GET /api/uploads/file/:storedName`（鉴权 + 查库 + 路径逃逸校验 + 恒 nosniff + inline/attachment 白名单）；SQL 控制台已收敛为只读（见踩坑点 19）；`POST /api/print` 拒绝 external/regulator。
 24c. **声明式权限登记（v2.19 包 C，2026-12-01）**：任何新路由（含 `/mcp`、`/ws/*`、静态挂载）必须在 `server/src/middleware/routePolicy.js` 的 `ROUTE_POLICIES` 登记 `kind`（public/token/roles）+ `allow` + `note`；漏登记 = 运行时恒 500 `ROUTE_POLICY_MISSING`（fail-closed）+ `node --test` 红灯（C-1 双向比对）。删除/改名路由要同步删登记项，否则过期登记同样红灯（确需保留的条件路由标 `optional: true`）。写方法放行 `external` 必须标 `externalOk`、放行 `regulator` 必须标 `readOnlyOk`（C-2 强制）；`HEAD` 按对应 `GET` 策略解析。`authMiddleware` 顶部的 `if (request.user) return;` 短路依赖 policyGuard 先行验签——若调整钩子顺序，停用账号回查语义不得丢失（C-4f 锁定）。
+24d. **提醒推送与 GET 分离（v2.19 红线收口，2026-12-01）**：`/api/intro/quarantine/reminders`、`/api/intro/qualification/reminders`、`/api/operations/overdue`、`/api/dist/reminders` 四个 GET **只读**返回；`sys_message` 推送由 `index.js` 的 60s 后台扫描器 `checkIntroReminders()` / `scanOperationOverdue()` / `checkDistReminders()` 负责。新增提醒不要塞回 GET（红线 7），照此拆「只读收集 + 扫描器推送」并补测试。
+24e. **数值过滤统一走 `numericCastGuard()`（v2.19 红线收口，2026-12-01）**：`server/src/routes/query.js` 导出的守卫排除 `NULL`、`''`、非数字文本后再 `CAST(... AS REAL)`；`buildConditionClause` 与 `buildBitableFilterClause` 的数字比较已统一使用。新增任何数值比较（含 MCP 侧复用）都复用该函数，不要裸写 `CAST`（红线 9）。排序/分组里的 `CAST` 另有空值排最后逻辑，不在此守卫范围。
 
 **前端**
 25. Tailwind 摇树：`.t-input` / `.t-card` 若无 JSX 直接引用会被编译剔除，真实样式由别名 `.glass-input { @apply t-input }` / `.glass-panel { @apply t-card }` 承载。verify 脚本断言的是 `.glass-input`，不是 `.t-input`。
@@ -201,6 +203,7 @@ verify_*.py / shots_*.py     根目录：Python API/UI 验证脚本与截图对�
 # 后端集成测试（node:test + fastify.inject，自动用临时 DB，不需起服务）
 cd server && node --test test/p0.test.mjs
 cd server && node --test test/integrity.test.mjs   # 数据完整性包 B：事务/改名级联/primary_id 判重/索引
+cd server && node --test test/redline.test.mjs     # 红线 4/5/7/9 回归：下载鉴权/控制台只读/GET 不写库/空值守卫
 cd print-agent && node --test test/                # 代理加固回归：配置/退避/队列/回写/红线 3 静态守卫
 
 # API 层验证（需 server 在 7800 运行；用硬编码 admin/admin123 登录）
@@ -220,7 +223,7 @@ node server/scripts/reconcile-orphans.mjs
 
 **验证脚本跑在生产库上**：`verify_*.py` 用 `admin/admin123` 登录真实服务器，部分脚本还直接用 `sqlite3` 打开 `server/data/brc.db` 对账。跑之前先备份。
 
-改动后快速自检：改后端 → `node --test server/test/p0.test.mjs server/test/integrity.test.mjs` + 起 server 跑 `verify_v215.py`；改前端 → `cd client && npm run build` → 刷新浏览器（server 实时读 `client/dist`，无需重启）→ 跑对应 `verify_ui_*.py`。
+改动后快速自检：改后端 → `node --test server/test/p0.test.mjs server/test/integrity.test.mjs server/test/redline.test.mjs` + 起 server 跑 `verify_v215.py`；改前端 → `cd client && npm run build` → 刷新浏览器（server 实时读 `client/dist`，无需重启）→ 跑对应 `verify_ui_*.py`。
 
 ## 文档位置
 

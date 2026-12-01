@@ -426,7 +426,7 @@ test('SEC-2 uploads：拒绝 .html/.svg 等可内联执行的扩展名，正常�
   assert.equal(del.statusCode, 200, del.body);
 });
 
-test('SEC-3 SQL 控制台：写语句命中 DENY_CRUD 表必须 403，普通表写仍放行并审计', async () => {
+test('SEC-3 SQL 控制台只读：一切写语句（含普通表 / 绕过写法）必须 403', async () => {
   const denied = await app.inject({
     method: 'POST', url: '/api/dbadmin/query', headers: adminHeaders(),
     payload: { sql: "DELETE FROM audit_log WHERE id = '__never__'", confirm: true },
@@ -451,13 +451,13 @@ test('SEC-3 SQL 控制台：写语句命中 DENY_CRUD 表必须 403，普通表�
   });
   assert.equal(denied4.statusCode, 403, '大小写变体 Audit_Log 不能绕过 DENY_CRUD');
 
-  const allowed = await app.inject({
+  // v2.19 红线 5：SQL 控制台收敛为只读——普通表的写语句同样拒绝（写路径改走界面/行级编辑）
+  const rejected = await app.inject({
     method: 'POST', url: '/api/dbadmin/query', headers: adminHeaders(),
     payload: { sql: 'DELETE FROM operator WHERE 0 = 1', confirm: true },
   });
-  assert.equal(allowed.statusCode, 200, allowed.body);
-  assert.equal(allowed.json().kind, 'write');
-  assert.ok(get("SELECT COUNT(*) AS c FROM audit_log WHERE action = 'EXEC_SQL'").c >= 1, '合法写操作仍应写审计');
+  assert.equal(rejected.statusCode, 403, '普通表写语句也必须被拒绝（SQL 控制台只读）');
+  assert.equal(rejected.json().error, 'READONLY_CONSOLE');
 });
 
 test('SEC-4 打印：监管方/外部用户禁止提交打印任务，操作员可提交', async () => {

@@ -97,6 +97,10 @@ verify_*.py / shots_*.py     根目录：Python API/UI 验证脚本与截图对�
 18. 自动备份默认**关闭**（`backup.enabled` 默认 false），需在设置里开；间隔/保留天数分别是 `backup.interval_hours`(24)、`backup.retention_days`(30)。
 19. 数据库管理台 SQL 控制台：`user / ai_token / login_log / audit_log / login_lock` 五表只读（`DENY_CRUD`）；DDL、多语句、`ATTACH`、`VACUUM`、危险 PRAGMA 一律拒绝；写操作二次确认并写审计。
 20. 巡检「指派给我」过滤在 **JS 侧**做（历史原因：sql.js 不支持相关子查询里的 `json_each`，会返回空结果）—— 不要改回 SQL 过滤。
+20b. **数据完整性包 B（v2.19，2026-12-01）**：`accession.primary_id` 唯一索引是**防御式迁移**——`schema.js` 启动时先查重复，有重复则告警跳过建索引（不静默删数、不阻断启动），清理重复后重启自动补建；POST/PUT `/api/accessions` 撞号回 409，INSERT 的 try/catch 兜住并发窗口。dbadmin SQL 控制台直插/改号撞号会报唯一约束错误，属预期行为。
+20c. **改名级联登记表**：凡存 username 的列必须登记进 `routes/auth.js` 的 `RENAME_CASCADE_SQL`（当前 8 条）；`audit_log` / `login_log` 有意不级联（审计留旧名）。漏登 = 改名后出现悬空引用。
+20d. **房间库存替换必须整体事务**：`PUT /api/rooms/:id` 的「清空+重灌」走 `tx()`，审计在事务提交后写——审计失败不回滚已提交库存。别再拆回逐条裸写。
+20e. `GET /api/rooms` 已去 N+1（一次查全量 inventory 在 JS 分组，items 带 roomId）；不要改回逐房间查询。
 
 **安全**
 21. JWT 密钥不能用硬编码默认值：优先 `JWT_SECRET` env，否则读写 `server/data/.jwt-secret`（随机生成、gitignore）。换密钥 = 所有人重新登录。
@@ -118,6 +122,7 @@ verify_*.py / shots_*.py     根目录：Python API/UI 验证脚本与截图对�
 ```bash
 # 后端集成测试（node:test + fastify.inject，自动用临时 DB，不需起服务）
 cd server && node --test test/p0.test.mjs
+cd server && node --test test/integrity.test.mjs   # 数据完整性包 B：事务/改名级联/primary_id 判重/索引
 
 # API 层验证（需 server 在 7800 运行；用硬编码 admin/admin123 登录）
 python verify_v215.py        # 多维表格契约、筛选与 sqlite 直查对照、权限、自由增键
@@ -136,7 +141,7 @@ node server/scripts/reconcile-orphans.mjs
 
 **验证脚本跑在生产库上**：`verify_*.py` 用 `admin/admin123` 登录真实服务器，部分脚本还直接用 `sqlite3` 打开 `server/data/brc.db` 对账。跑之前先备份。
 
-改动后快速自检：改后端 → `node --test server/test/p0.test.mjs` + 起 server 跑 `verify_v215.py`；改前端 → `cd client && npm run build` → 刷新浏览器（server 实时读 `client/dist`，无需重启）→ 跑对应 `verify_ui_*.py`。
+改动后快速自检：改后端 → `node --test server/test/p0.test.mjs server/test/integrity.test.mjs` + 起 server 跑 `verify_v215.py`；改前端 → `cd client && npm run build` → 刷新浏览器（server 实时读 `client/dist`，无需重启）→ 跑对应 `verify_ui_*.py`。
 
 ## 文档位置
 

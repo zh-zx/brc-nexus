@@ -1,4 +1,4 @@
-import { getDb, run, get, all } from '../db/connection.js';
+import { getDb, run, get, all, tx } from '../db/connection.js';
 import { guardedDelete } from '../db/refs.js';
 import { writeAudit } from '../lib/audit.js';
 import { authMiddleware } from '../middleware/auth.js';
@@ -58,16 +58,19 @@ export default async function settingsRoutes(fastify) {
   // Rooms
   fastify.get('/api/rooms', { preHandler: [authMiddleware] }, async (request, reply) => {
     const rooms = all('SELECT * FROM room ORDER BY name ASC');
-    const enriched = rooms.map(room => {
+    // v2.19 数据完整性（包 B）：一次取出全部库存再按房间分组，替代逐房间查询（N+1）。
+    const itemsByRoom = new Map();
+    for (const i of all('SELECT * FROM inventory')) {
       // 转为 camelCase，与前端字段命名一致
-      const items = all('SELECT * FROM inventory WHERE room_id = ?', [room.id])
-        .map(i => ({
-          id: i.id, accessionId: i.accession_id, roomId: i.room_id,
-          germplasmName: i.germplasm_name, quantity: i.quantity, form: i.form,
-          barcode: i.barcode, updatedAt: i.updated_at,
-        }));
-      return { ...room, items };
-    });
+      const item = {
+        id: i.id, accessionId: i.accession_id, roomId: i.room_id,
+        germplasmName: i.germplasm_name, quantity: i.quantity, form: i.form,
+        barcode: i.barcode, updatedAt: i.updated_at,
+      };
+      if (!itemsByRoom.has(i.room_id)) itemsByRoom.set(i.room_id, []);
+      itemsByRoom.get(i.room_id).push(item);
+    }
+    const enriched = rooms.map(room => ({ ...room, items: itemsByRoom.get(room.id) || [] }));
     return { rooms: enriched };
   });
 
@@ -82,14 +85,21 @@ export default async function settingsRoutes(fastify) {
 
   fastify.put('/api/rooms/:id', { preHandler: [authMiddleware] }, async (request, reply) => {
     const room = request.body;
-    run('UPDATE room SET name = ? WHERE id = ?', [room.name, request.params.id]);
-    if (Array.isArray(room.items)) {
-      // v2.19 P0 审计：库存批量替换是「整房间清空重灌」，可静默改动实物数量/种质归属——记录前后快照。
-      const before = all('SELECT germplasm_name, accession_id, quantity, form FROM inventory WHERE room_id = ?', [request.params.id])
+    const { v4: uuidv4 } = await import('uuid');
+    if (!Array.isArray(room.items)) {
+      run('UPDATE room SET name = ? WHERE id = ?', [room.name, request.params.id]);
+      return { success: true };
+    }
+    // v2.19 数据完整性（包 B）：库存批量替换是「整房间清空重灌」，必须整体事务——
+    // 中途任一插入失败即回滚，避免房间被清空却只灌进一半物品（实物账实不符）。
+    // 审计在事务提交后写（审计失败不阻断业务，也不反过来回滚已提交的库存）。
+    const { before, after } = tx((h) => {
+      h.run('UPDATE room SET name = ? WHERE id = ?', [room.name, request.params.id]);
+      // 审计快照：库存批量替换可静默改动实物数量/种质归属，记录前后明细。
+      const beforeRows = h.all('SELECT germplasm_name, accession_id, quantity, form FROM inventory WHERE room_id = ?', [request.params.id])
         .map(r => ({ name: r.germplasm_name, accessionId: r.accession_id, qty: r.quantity, form: r.form }));
-      run('DELETE FROM inventory WHERE room_id = ?', [request.params.id]);
-      const { v4: uuidv4 } = await import('uuid');
-      const after = [];
+      h.run('DELETE FROM inventory WHERE room_id = ?', [request.params.id]);
+      const afterRows = [];
       for (const item of room.items) {
         // 兼容 camelCase（前端新物品）与 snake_case（历史负载）两种字段名，undefined 统一兜底
         const name = item.germplasmName ?? item.germplasm_name ?? null;
@@ -97,19 +107,20 @@ export default async function settingsRoutes(fastify) {
         const qty = item.quantity ?? 0;
         const form = item.form ?? 'Glass Tube';
         if (!name) continue; // 无名称的空物品直接跳过
-        run('INSERT INTO inventory (id, accession_id, room_id, germplasm_name, quantity, form, updated_at) VALUES (?, ?, ?, ?, ?, ?, datetime(\'now\'))',
+        h.run('INSERT INTO inventory (id, accession_id, room_id, germplasm_name, quantity, form, updated_at) VALUES (?, ?, ?, ?, ?, ?, datetime(\'now\'))',
           [item.id || uuidv4(), accId, request.params.id, name, qty, form]);
-        after.push({ name, accessionId: accId, qty, form });
+        afterRows.push({ name, accessionId: accId, qty, form });
       }
-      writeAudit({
-        table: 'inventory',
-        recordId: request.params.id,
-        action: 'INVENTORY_REPLACE',
-        req: request,
-        before: { roomId: request.params.id, count: before.length, items: before.slice(0, 200) },
-        after: { roomId: request.params.id, count: after.length, items: after.slice(0, 200) },
-      });
-    }
+      return { before: beforeRows, after: afterRows };
+    });
+    writeAudit({
+      table: 'inventory',
+      recordId: request.params.id,
+      action: 'INVENTORY_REPLACE',
+      req: request,
+      before: { roomId: request.params.id, count: before.length, items: before.slice(0, 200) },
+      after: { roomId: request.params.id, count: after.length, items: after.slice(0, 200) },
+    });
     return { success: true };
   });
 

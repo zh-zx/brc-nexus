@@ -1279,3 +1279,24 @@ v2.5 引入「以我为中心」的入口：每个用户类型登录后进入**�
 **验证**：新增 4 条 SEC 用例（先红后绿）；`node --test server/test/p0.test.mjs` **17/17 全绿**；重启真实服务（7800）真库端到端 **16/16 全过**——admin 可见 `ai_api_token`、监管方看不到任何 `*token*` 键且仍拿到 `data_source_mode`；`evil.html` 上传被拒、`ok.png` 放行后已清理；SQL 控制台 `DELETE audit_log` 与 `UPDATE "user"` 均 403 且审计表行数不变，`UPDATE "main"."user"` / `DELETE FROM Audit_Log` 等绕过形态亦 403、合法写仍 200；监管方提交打印 403 且 `print_job` 行数不变；`/uploads/` 响应带 `nosniff`。临时 E2E 用户与上传文件均已清理。
 
 **备注**：白名单不含 svg/xml/html 等可内联执行类型，将来确需 SVG 附件须先评估再放行；存量已上传的危险扩展名未物理删除（下载不受影响，只是浏览器不再内联执行）。审查其余意见见「六十八」的计划（数据完整性 / RBAC 收口 / print-agent 加固 / 前端性能 / 工程治理）。
+
+## 六十八、数据完整性包 B：库存替换事务化 / 改名级联补齐 / primary_id 判重 + 唯一索引 / 补 6 组索引 / rooms 去 N+1（v2.19 生产就绪，2026-12-01）
+
+**由来**：审查第 2 组意见（P1 权限·数据一致性）经逐条源码核实属实，部分项自 v2.7 引擎迁移后就存在：
+
+1. `PUT /api/rooms/:id` 的库存批量替换是「先 DELETE 全房间库存，再逐条 INSERT」，**不在事务里**——中途任一插入抛错，房间已被清空、只灌进一半物品，实物账与系统账直接脱节，连房间改名也会「半改」。
+2. 用户改名级联只覆盖 5 处（`operation_record.operator` / `freezer_movement.operator` / `user.approved_by` / `work_order_feedback.username` / `work_daily_report.username`），**漏了 `ai_token.created_by`、`upload_file.uploaded_by`、`accession.last_modified_by`** 三处——改名后这些记录指向不存在的用户名；且用户行更新与级联不在同一事务，中途失败会留下半改状态。
+3. `accession.primary_id` 是业务唯一编号（界面建行 / Excel 导入都按它匹配），但**没有唯一约束**——并发建行或脚本直插可产生重复编号，批量修改会命中多行、统计失真。
+4. `inventory`（room_id / accession_id）、`accession_omics.accession_id`、`dist_approval/order/tracking.request_id` 这些高频外键列**无索引**，每次聚合/详情/审批链都全表扫。
+5. `GET /api/rooms` 逐房间单独查库存（N+1）。
+
+**做了什么**：
+
+- `server/src/db/schema.js`：迁移尾部新增**防御式唯一索引**——先查是否有重复 `primary_id`，有则告警并跳过建索引（不静默删数据、不阻断启动），清理重复后重启自动补建；另补 6 组索引（`idx_inventory_room`、`idx_inventory_accession`、`idx_omics_accession`、`idx_dist_approval_request`、`idx_dist_order_request`、`idx_dist_tracking_request`）。
+- `server/src/routes/accessions.js`：POST 建行前按 `primary_id` 查重 → 409 并回 `existingId`；INSERT 包 try/catch，并发窗口下撞唯一索引同样回 409（不再变 500）；PUT 改号查重（排除自身）→ 409。
+- `server/src/routes/auth.js`：级联 SQL 收敛为模块级登记表 `RENAME_CASCADE_SQL`（现有 8 条，注释写明 `audit_log` / `login_log` 有意不级联、审计留旧名）；用户行更新与全部级联放进同一 `tx()`。
+- `server/src/routes/settings.js`：`GET /api/rooms` 一次取全量库存按 `room_id` 在 JS 分组（items 带 roomId，字段名保持不变）；`PUT /api/rooms/:id` 的「清空 + 重灌」整体走 `tx()`，返回 before/after 快照，审计移至事务提交后写（审计失败不阻断、也不回滚已提交库存）。
+
+**验证**：新增 `server/test/integrity.test.mjs` 6 项——B-1 库存替换中途失败整体回滚（房间名 + 旧库存保留）；B-2 `GET /api/rooms` 聚合回归；B-3 改名级联三列 + 既有级联不回归 + 审计留旧名；B-4 建行/改号撞号 409 且唯一索引存在；B-5 六组索引齐全；B-6 子进程模拟历史库含重复编号——迁移不崩溃、跳过唯一索引并输出告警。先红后绿，最终 `node --test test/p0.test.mjs test/integrity.test.mjs` **23/23 全绿**。重启真实服务（7800）后真库端到端 **17/17 全过**：临时用户改名后 `ai_token.created_by` / `upload_file.uploaded_by` / `accession.last_modified_by` 三列同步为新名；建行撞号 409（`existingId` 指向直插行）、改号撞既有编号 CIP-001 409；临时房间写入 1 件库存后，第二次替换带非法 quantity 返回 500，房间名与旧库存（E2E-OK ×5）原样保留；`GET /api/rooms` 聚合正确；真库 7 个索引（唯一 + 6 组）全部存在。临时用户/令牌/上传/种质/房间均已清理（清理后直查计数全 0）。
+
+**备注（范围外，未纳入本次）**：库里还有其他存 username 的列（`excel_upload.uploaded_by`、`dist_request.created_by`、`dist_order.handler`、`work_order.created_by`、`cryo_record.operator`、`subculture_event.operator`、`accession_omics.created_by` 等），是否一并纳入改名级联待用户决定。审查其余整改包（C RBAC 收口 / D print-agent 加固 / E 前端性能 / F 工程治理）按顺序排期。

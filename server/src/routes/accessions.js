@@ -177,13 +177,24 @@ export default async function accessionRoutes(fastify) {
     if (!data) return reply.status(400).send({ error: '请求体不能为空' });
     const primaryId = data.primaryId || data.primary_id || '';
     if (!primaryId) return reply.status(400).send({ error: '种质编号 (primaryId) 不能为空' });
+    // v2.19 数据完整性（包 B）：primary_id 是业务唯一编号，建行前先判重（唯一索引兜底防并发）。
+    const dup = get('SELECT id FROM accession WHERE primary_id = ?', [primaryId]);
+    if (dup) return reply.status(409).send({ error: '种质编号已存在', primaryId, existingId: dup.id });
     const { v4: uuidv4 } = await import('uuid');
     const id = uuidv4();
     const displayName = data.displayName || data.display_name || primaryId;
     const species = data.species || '';
     const origin = data.origin || '';
-    run('INSERT INTO accession (id, data_json, primary_id, display_name, species, origin, last_modified_by, last_modified_at) VALUES (?, ?, ?, ?, ?, ?, ?, datetime(\'now\'))',
-      [id, JSON.stringify(data), primaryId, displayName, species, origin, request.user?.username || '']);
+    try {
+      run('INSERT INTO accession (id, data_json, primary_id, display_name, species, origin, last_modified_by, last_modified_at) VALUES (?, ?, ?, ?, ?, ?, ?, datetime(\'now\'))',
+        [id, JSON.stringify(data), primaryId, displayName, species, origin, request.user?.username || '']);
+    } catch (e) {
+      // 并发窗口下唯一索引是最终防线：撞号同样回 409 而不是 500
+      if (/UNIQUE constraint failed/.test(e.message || '')) {
+        return reply.status(409).send({ error: '种质编号已存在', primaryId });
+      }
+      throw e;
+    }
     const row = get('SELECT * FROM accession WHERE id = ?', [id]);
     return {
       ...JSON.parse(row.data_json),
@@ -202,6 +213,11 @@ export default async function accessionRoutes(fastify) {
     const data = request.body;
     if (!data) return reply.status(400).send({ error: '请求体不能为空' });
     const primaryId = data.primaryId || data.primary_id || oldRow.primary_id || '';
+    // v2.19 数据完整性（包 B）：改号不得撞其它记录的编号（唯一索引兜底，避免 SQLite 约束错误变 500）。
+    if (primaryId && primaryId !== oldRow.primary_id) {
+      const dup = get('SELECT id FROM accession WHERE primary_id = ? AND id != ?', [primaryId, request.params.id]);
+      if (dup) return reply.status(409).send({ error: '种质编号已存在', primaryId, existingId: dup.id });
+    }
     const displayName = data.displayName || data.display_name || primaryId;
     const species = data.species || '';
     const origin = data.origin || '';

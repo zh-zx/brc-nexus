@@ -1,4 +1,4 @@
-import { getDb, run, get, all, exec } from '../db/connection.js';
+import { getDb, run, get, all, exec, tx } from '../db/connection.js';
 import bcrypt from 'bcryptjs';
 import { v4 as uuidv4 } from 'uuid';
 import { signToken, authMiddleware } from '../middleware/auth.js';
@@ -21,6 +21,21 @@ function isLocked(username) {
   if (new Date(lock.locked_until).getTime() > Date.now()) return lock;
   return null;
 }
+
+// v2.19 数据完整性（包 B）：用户名改动时需同步的功能引用（表.列存的是 username）。
+// audit_log / login_log 有意不级联——审计留痕保留历史原名，不可篡改。
+// 新增「存 username 的列」时必须登记到这里，否则改名后会留下悬空引用。
+const RENAME_CASCADE_SQL = [
+  'UPDATE operation_record SET operator = ? WHERE operator = ?',
+  'UPDATE freezer_movement SET operator = ? WHERE operator = ?',
+  'UPDATE user SET approved_by = ? WHERE approved_by = ?',
+  'UPDATE work_order_feedback SET username = ? WHERE username = ?',
+  'UPDATE work_daily_report SET username = ? WHERE username = ?',
+  // 包 B 补齐此前遗漏的三处
+  'UPDATE ai_token SET created_by = ? WHERE created_by = ?',
+  'UPDATE upload_file SET uploaded_by = ? WHERE uploaded_by = ?',
+  'UPDATE accession SET last_modified_by = ? WHERE last_modified_by = ?',
+];
 
 export default async function authRoutes(fastify) {
   fastify.get('/api/auth/status', async (request, reply) => {
@@ -216,19 +231,17 @@ export default async function authRoutes(fastify) {
       params.push(newUsername);
     }
 
-    if (updates.length > 0) {
-      params.push(uid);
-      run(`UPDATE user SET ${updates.join(', ')} WHERE id = ?`, params);
-    }
-
-    // 级联：同步功能引用的显示用户名（审计日志/登录日志保留历史原名，不可篡改）
-    if (newUsername !== oldUsername) {
-      run('UPDATE operation_record SET operator = ? WHERE operator = ?', [newUsername, oldUsername]);
-      run('UPDATE freezer_movement SET operator = ? WHERE operator = ?', [newUsername, oldUsername]);
-      run('UPDATE user SET approved_by = ? WHERE approved_by = ?', [newUsername, oldUsername]);
-      run('UPDATE work_order_feedback SET username = ? WHERE username = ?', [newUsername, oldUsername]);
-      run('UPDATE work_daily_report SET username = ? WHERE username = ?', [newUsername, oldUsername]);
-      // audit_log / login_log 不级联（审计留痕原则）
+    // v2.19 数据完整性（包 B）：用户行更新与改名级联放进同一事务，
+    // 避免中途失败留下「用户名已改、部分业务引用还是旧名」的半改状态。
+    if (updates.length > 0 || newUsername !== oldUsername) {
+      tx((h) => {
+        if (updates.length > 0) {
+          h.run(`UPDATE user SET ${updates.join(', ')} WHERE id = ?`, [...params, uid]);
+        }
+        if (newUsername !== oldUsername) {
+          for (const sql of RENAME_CASCADE_SQL) h.run(sql, [newUsername, oldUsername]);
+        }
+      });
     }
 
     // 审计

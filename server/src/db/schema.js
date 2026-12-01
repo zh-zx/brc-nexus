@@ -973,5 +973,27 @@ export function runMigrations() {
   // 工单报工：按工单时间线
   run(`CREATE INDEX IF NOT EXISTS idx_wofb_created ON work_order_feedback(created_at)`);
 
+  // ---- v2.19 数据完整性（包 B）：业务键唯一 + 高频子表索引 ----
+  // primary_id 是种质的业务编号（Excel 导入 / 界面建行 / 批量修改都以它为行身份），必须唯一。
+  // SQLite 不能给既有表追加 UNIQUE 约束 → 建唯一索引。历史库若已有重复编号：
+  // 不静默删数据、不阻断启动——跳过建索引并告警（应用层判重仍兜底），清理重复行后重启即自动补建。
+  try {
+    const dup = get(`SELECT primary_id, COUNT(*) AS c FROM accession WHERE primary_id IS NOT NULL GROUP BY primary_id HAVING c > 1 LIMIT 1`);
+    if (dup) {
+      console.warn(`[schema] accession 存在重复 primary_id（如 "${dup.primary_id}" ×${dup.c}），暂不创建唯一索引；请清理重复行后重启`);
+    } else {
+      run(`CREATE UNIQUE INDEX IF NOT EXISTS idx_accession_primary_id_unique ON accession(primary_id)`);
+    }
+  } catch (e) {
+    console.warn('[schema] 创建 primary_id 唯一索引失败，已跳过：', e.message);
+  }
+  // 高频子表查询：库存按房间/种质展开（rooms、删除拦截、完整性扫描）、omics、分发详情三件套
+  run(`CREATE INDEX IF NOT EXISTS idx_inventory_room ON inventory(room_id)`);
+  run(`CREATE INDEX IF NOT EXISTS idx_inventory_accession ON inventory(accession_id)`);
+  run(`CREATE INDEX IF NOT EXISTS idx_omics_accession ON accession_omics(accession_id)`);
+  run(`CREATE INDEX IF NOT EXISTS idx_dist_approval_request ON dist_approval(request_id)`);
+  run(`CREATE INDEX IF NOT EXISTS idx_dist_order_request ON dist_order(request_id)`);
+  run(`CREATE INDEX IF NOT EXISTS idx_dist_tracking_request ON dist_tracking(request_id)`);
+
   console.log('Database migrations complete');
 }
